@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -82,18 +83,31 @@ func (h *Handler) run(ctx context.Context, sock *websocket.Conn, userID string) 
 		}
 	}()
 
-	// The client sends nothing but its own keepalives. Reading is still
-	// necessary — it's how a closed connection is noticed — so a reader runs
-	// purely to cancel the context when the socket ends.
+	// The client sends one thing: a `ping`, which is answered with a `pong` (see
+	// pongFor). Reading is necessary anyway — it's how a closed connection is
+	// noticed — so the reader also cancels the context when the socket ends.
 	go func() {
 		defer cancel()
 		for {
-			if _, _, err := sock.Read(ctx); err != nil {
+			typ, msg, err := sock.Read(ctx)
+			if err != nil {
 				return
 			}
-			// Anything a client sends is ignored rather than refused. This
-			// channel is one-directional by design, and a future client that
-			// says hello should not be disconnected for it.
+			if typ != websocket.MessageText {
+				continue
+			}
+			// The answer goes through the one writer below, never straight onto
+			// the socket from here, so two goroutines never write at once. A full
+			// queue drops it like any frame: that sample is lost and the next
+			// ping is a fresh one.
+			if pong, ok := pongFor(msg); ok {
+				select {
+				case c.out <- pong:
+				default:
+				}
+			}
+			// Anything else a client sends is ignored rather than refused. A
+			// future client that says hello should not be disconnected for it.
 		}
 	}()
 
@@ -134,6 +148,41 @@ func (h *Handler) userFromToken(token string) (string, error) {
 		return "", errors.New("token has no user")
 	}
 	return claims.UserID, nil
+}
+
+// KindPing and KindPong are the one exchange a client starts: it sends
+// `{"t":"ping","d":<anything>}` and gets `{"t":"pong","d":<the same>}` straight
+// back, on this socket only. It exists so the app can show the round trip to
+// the server. The WebSocket's own ping (below, every pingPeriod) can't do that:
+// a browser answers it without ever telling the page.
+//
+// `d` is echoed as the client wrote it and never read here, so the client can
+// match an answer to its question (a counter, a timestamp). It goes back to the
+// socket it came from and nowhere else, so echoing it reveals nothing.
+const (
+	KindPing = "ping"
+	KindPong = "pong"
+)
+
+// pongFor answers a ping. Anything else, including a frame that isn't JSON,
+// is not a ping and gets no answer.
+func pongFor(msg []byte) ([]byte, bool) {
+	var in struct {
+		T string          `json:"t"`
+		D json.RawMessage `json:"d"`
+	}
+	if err := json.Unmarshal(msg, &in); err != nil || in.T != KindPing {
+		return nil, false
+	}
+	out := Frame{T: KindPong}
+	if len(in.D) > 0 {
+		out.D = in.D
+	}
+	frame, err := json.Marshal(out)
+	if err != nil {
+		return nil, false
+	}
+	return frame, true
 }
 
 // bearerFromProtocols pulls the token out of `Sec-WebSocket-Protocol:
