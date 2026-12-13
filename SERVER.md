@@ -182,7 +182,7 @@ The contract will be split into HTTP (request/response) and WebSocket (real-time
 
 **HTTP**
 - Auth: register, login, refresh, logout.
-- Friends: get my friend code, send friend request (by code), list/accept/reject requests, list friends, remove/block.
+- Friends: get my friend code, send friend request (by code), list/accept/reject requests, cancel a request I sent, list friends, remove/block.
 - Nodes: list catalog, download a node bundle, publish a node. **(Built — see "Node store".)**
 - Sharing: grant share, revoke share, list shares.
 - Profiles: CRUD about-cards, CRUD self-cards + visibility, fetch a friend's profile (resolves what they've made visible to me).

@@ -185,6 +185,29 @@ func deleteFriendship(ctx context.Context, db dbExecutor, userA, userB string) e
 	return nil
 }
 
+// deletePendingRequestSQL withdraws a pending request, and only one that $3
+// sent. Every condition is in the WHERE, so an accepted or blocked row, or a
+// request pending the other way, is left alone and reported as nothing removed.
+// Under READ COMMITTED a concurrent accept that commits first is re-checked
+// against this WHERE, so the cancel cannot delete a friendship that just began.
+const deletePendingRequestSQL = `
+DELETE FROM friendships
+WHERE user_a_id = $1 AND user_b_id = $2
+  AND state = 'pending'
+  AND requested_by = $3
+`
+
+// deletePendingRequest reports whether a row was removed. The pair MUST already
+// be canonicalized (userA < userB); requesterID must be one of them for anything
+// to match.
+func deletePendingRequest(ctx context.Context, db dbExecutor, userA, userB, requesterID string) (bool, error) {
+	tag, err := db.Exec(ctx, deletePendingRequestSQL, userA, userB, requesterID)
+	if err != nil {
+		return false, fmt.Errorf("delete pending request: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 const insertBlockedFriendshipSQL = `
 INSERT INTO friendships (user_a_id, user_b_id, state, requested_by)
 VALUES ($1, $2, 'blocked', $3)

@@ -622,6 +622,7 @@ func buildAndServe() (*app, error) {
 		r.Post("/friends/requests", friendsHandler.SendRequest)
 		r.Post("/friends/requests/{requesterID}/accept", friendsHandler.AcceptRequest)
 		r.Post("/friends/requests/{requesterID}/reject", friendsHandler.RejectRequest)
+		r.Delete("/friends/requests/{addresseeID}", friendsHandler.CancelRequest)
 		r.Delete("/friends/{userID}", friendsHandler.RemoveFriend)
 		r.Post("/friends/{userID}/block", friendsHandler.Block)
 		r.Post("/friends/{userID}/unblock", friendsHandler.Unblock)

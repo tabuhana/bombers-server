@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/oklog/ulid/v2"
 
 	"github.com/tabuhana/bombers-server/internal/auth"
 	"github.com/tabuhana/bombers-server/internal/httpx"
@@ -35,6 +36,12 @@ const (
 	errUnknownRequest        = "unknown_request"
 	errCannotActOnOwnRequest = "cannot_act_on_own_request"
 
+	// Cancel error codes. errNoPendingRequest is every "nothing to cancel" case
+	// at once: no row, an accepted or blocked row, a request the OTHER person
+	// sent, and a repeat of a cancel that already landed.
+	errNoPendingRequest = "no_pending_request"
+	errInvalidUserID    = "invalid_user_id"
+
 	// Remove/block/unblock error codes.
 	errNotFriends      = "not_friends"
 	errCannotBlockSelf = "cannot_block_self"
@@ -55,19 +62,23 @@ const (
 )
 
 // Notify is called when the other party should look at their friends list
-// again — a request arrived, one they sent was accepted or rejected, or a friend
-// removed them. A function rather
+// again — a request arrived, one they sent was accepted or rejected, one sent to
+// them was cancelled, or a friend removed them. A function rather
 // than an import of the notify package: a domain reaching into another domain is
 // the thing this codebase does not do. Nil means nobody is listening.
 type Notify func(userID string)
 
 type Handler struct {
-	pool   *pgxpool.Pool
+	pool *pgxpool.Pool
+	// db is the same pool, seen as the narrow dbExecutor the single-statement
+	// paths need (today: CancelRequest). It is a field of its own so a test can
+	// stand a fake in for it without a database.
+	db     dbExecutor
 	notify Notify
 }
 
 func NewHandler(pool *pgxpool.Pool, notify Notify) *Handler {
-	return &Handler{pool: pool, notify: notify}
+	return &Handler{pool: pool, db: pool, notify: notify}
 }
 
 func (h *Handler) nudge(userID string) {
@@ -390,6 +401,52 @@ func (h *Handler) applyRequestAction(ctx context.Context, authedID, requesterID 
 		return nil, "", err
 	}
 	return user, newState, nil
+}
+
+// CancelRequest withdraws a pending request the caller SENT, deleting the row
+// so either side can send a fresh one later — the sender's mirror of
+// RejectRequest. The path names the ADDRESSEE (the `id` from the `outgoing`
+// half of GET /friends/requests).
+//
+// The whole rule is one DELETE whose WHERE carries every condition (pending,
+// and requested_by is the caller), so there is no read-then-write to race: an
+// accept that commits first leaves an accepted row the DELETE no longer
+// matches. Anything it does not match is the same 404 no_pending_request — no
+// row, accepted, blocked either way, a request the other person sent, and a
+// repeat — so the answer never says whether a block exists.
+//
+// An id that cannot be a user id at all (user ids are ULIDs) is 400 before any
+// query, which also keeps bytes Postgres refuses in a text parameter (NUL,
+// invalid UTF-8) from turning into a 500.
+func (h *Handler) CancelRequest(w http.ResponseWriter, r *http.Request) {
+	authedID, ok := auth.UserIDFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	addresseeID := chi.URLParam(r, "addresseeID")
+	if _, err := ulid.ParseStrict(addresseeID); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, errInvalidUserID)
+		return
+	}
+
+	userA, userB := canonicalPair(authedID, addresseeID)
+	cancelled, err := deletePendingRequest(r.Context(), h.db, userA, userB, authedID)
+	if err != nil {
+		logx.Error("friends: cancel request: %v", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "could not cancel request")
+		return
+	}
+	if !cancelled {
+		httpx.WriteError(w, http.StatusNotFound, errNoPendingRequest)
+		return
+	}
+
+	// Tell the person it was sent to: it is sitting in their incoming list, and
+	// nothing local to them happened that could make it go away.
+	h.nudge(addresseeID)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // listFriendsResponse wraps the result list in an object instead of returning
