@@ -80,6 +80,11 @@ func TestScopeSetDefaults(t *testing.T) {
 	if granted.Has(PeopleRead) {
 		t.Error("an unrelated scope came along")
 	}
+
+	friendsOnly := NewSet([]string{string(FriendsRead)})
+	if friendsOnly.Has(FriendsWrite) {
+		t.Error("friends:read leaked into friends:write — read must not imply write")
+	}
 }
 
 func TestValidRejectsInvented(t *testing.T) {

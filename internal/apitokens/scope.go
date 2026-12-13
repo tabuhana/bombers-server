@@ -43,6 +43,12 @@ const (
 	// FriendsRead is the graph — who you know, not what you think of them.
 	FriendsRead Scope = "friends:read"
 
+	// FriendsWrite changes the graph: sending, accepting, rejecting and
+	// cancelling requests, removing a friend, and blocking and unblocking.
+	// Separate from read for the reason messages are: each of these is
+	// something another person sees you do.
+	FriendsWrite Scope = "friends:write"
+
 	// MessagesRead / MessagesWrite are DMs. Write is separate because sending a
 	// message to another person is the one thing here with a social consequence
 	// a mistake can't take back.
@@ -76,6 +82,7 @@ var All = []Scope{
 	StoreRead,
 	StoreWrite,
 	FriendsRead,
+	FriendsWrite,
 	PeopleRead,
 	MessagesRead,
 	MessagesWrite,

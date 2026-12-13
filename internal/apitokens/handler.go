@@ -192,6 +192,8 @@ func describe(s Scope) string {
 		return "Read the cards you keep about people"
 	case FriendsRead:
 		return "See who you're friends with"
+	case FriendsWrite:
+		return "Send, accept, reject and cancel friend requests, remove friends, and block and unblock people as you"
 	case MessagesRead:
 		return "Read and search your direct messages, who you've talked to, and what's been read"
 	case MessagesWrite:

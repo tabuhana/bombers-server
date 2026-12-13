@@ -619,13 +619,9 @@ func buildAndServe() (*app, error) {
 			r.Post("/me/tokens", tokensHandler.Create)
 			r.Delete("/me/tokens/{id}", tokensHandler.Revoke)
 		})
-		r.Post("/friends/requests", friendsHandler.SendRequest)
-		r.Post("/friends/requests/{requesterID}/accept", friendsHandler.AcceptRequest)
-		r.Post("/friends/requests/{requesterID}/reject", friendsHandler.RejectRequest)
-		r.Delete("/friends/requests/{addresseeID}", friendsHandler.CancelRequest)
-		r.Delete("/friends/{userID}", friendsHandler.RemoveFriend)
-		r.Post("/friends/{userID}/block", friendsHandler.Block)
-		r.Post("/friends/{userID}/unblock", friendsHandler.Unblock)
+		// Token scope: changing the friend graph. In a file of its own so the
+		// test can mount exactly what main mounts.
+		registerFriendWrites(r, friendsHandler)
 		r.Put("/me/profile", profilesHandler.UpdateMine)
 		// Your status AND your heartbeat, in one write: two calls that must
 		// agree are two calls that can disagree.
