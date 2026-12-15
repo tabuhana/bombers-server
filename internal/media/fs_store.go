@@ -216,6 +216,43 @@ func (s *FSStore) ListObjects(_ context.Context, prefix string) ([]string, error
 	return keys, nil
 }
 
+// SizeOfPrefix sums the bytes and counts the objects under a key prefix (pass ""
+// for everything). Admin usage only; it is not part of Store, so the test fakes
+// that implement Store need not know it exists.
+func (s *FSStore) SizeOfPrefix(ctx context.Context, prefix string) (int64, int, error) {
+	var total int64
+	var count int
+	err := filepath.WalkDir(s.dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, rerr := filepath.Rel(s.dir, path)
+		if rerr != nil {
+			return rerr
+		}
+		if prefix != "" && !strings.HasPrefix(filepath.ToSlash(rel), prefix) {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return nil // vanished between listing and stat: not part of the total
+		}
+		total += info.Size()
+		count++
+		return nil
+	})
+	if err != nil {
+		return 0, 0, fmt.Errorf("size objects: %w", err)
+	}
+	return total, count, nil
+}
+
 func (s *FSStore) RemovePrefix(_ context.Context, prefix string) error {
 	target, err := s.objectPath(prefix)
 	if err != nil {

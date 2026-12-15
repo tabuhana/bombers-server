@@ -5,12 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/tabuhana/bombers-server/internal/logx"
+	"github.com/tabuhana/bombers-server/internal/media"
+	"github.com/tabuhana/bombers-server/internal/readycopy"
+	"github.com/tabuhana/bombers-server/internal/types"
 )
 
 // BundleLimit caps a published store bundle — app sources are small text
@@ -50,6 +56,9 @@ type CatalogEntry struct {
 	// `requiresApp`. The client refuses to install or update onto anything
 	// older and says so. Empty means no floor.
 	RequiresApp string
+	// Contract is the number the PUBLISHING client sent, stored with the item and
+	// stamped on its ready copy. The server never derives or raises it.
+	Contract int
 }
 
 // BundleInfo is what publishing extracts from a {manifest, files} bundle for
@@ -117,7 +126,8 @@ SELECT id, name, version,
        COALESCE(bundle->'manifest'->>'description', ''),
        COALESCE(bundle->'manifest'->'tags', '[]'::jsonb),
        updated_at,
-       COALESCE(bundle->'manifest'->>'requiresApp', '')
+       COALESCE(bundle->'manifest'->>'requiresApp', ''),
+       contract
 FROM apps
 ORDER BY name
 `
@@ -154,7 +164,7 @@ func Catalog(ctx context.Context, db dbExecutor) ([]CatalogEntry, error) {
 	for rows.Next() {
 		var e CatalogEntry
 		var rawTags json.RawMessage
-		if err := rows.Scan(&e.ID, &e.Name, &e.Version, &e.Icon, &e.Description, &rawTags, &e.UpdatedAt, &e.RequiresApp); err != nil {
+		if err := rows.Scan(&e.ID, &e.Name, &e.Version, &e.Icon, &e.Description, &rawTags, &e.UpdatedAt, &e.RequiresApp, &e.Contract); err != nil {
 			return nil, fmt.Errorf("scan catalog entry: %w", err)
 		}
 		// A raw message is written straight into the response, so an empty one
@@ -182,31 +192,149 @@ func Bundle(ctx context.Context, db dbExecutor, id string) (json.RawMessage, err
 	return bundle, nil
 }
 
+// BundleAndReady returns the stored source and the ready copy beside it (nil
+// when the item has none yet), or pgx.ErrNoRows for an unknown id.
+func BundleAndReady(ctx context.Context, db dbExecutor, id string) (bundle, ready json.RawMessage, err error) {
+	if err := db.QueryRow(ctx, `SELECT bundle, ready FROM apps WHERE id = $1`, id).Scan(&bundle, &ready); err != nil {
+		return nil, nil, err
+	}
+	return bundle, ready, nil
+}
+
+// A REPUBLISH REPLACES THE SOURCE AND THE READY COPY TOGETHER, in one statement,
+// and brings back a source an operator had freed: the new source is the one the
+// new copy was built from, so the two can never describe different code.
 const upsertSQL = `
-INSERT INTO apps (id, name, version, bundle, updated_at)
-VALUES ($1, $2, $3, $4, now())
+INSERT INTO apps (id, name, version, bundle, contract, ready, source_deleted_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, NULL, now())
 ON CONFLICT (id) DO UPDATE SET
   name = EXCLUDED.name, version = EXCLUDED.version,
-  bundle = EXCLUDED.bundle, updated_at = now()
+  bundle = EXCLUDED.bundle, contract = EXCLUDED.contract,
+  ready = EXCLUDED.ready, source_deleted_at = NULL,
+  updated_at = now()
 `
 
-// PublishBundle validates a raw {manifest, files} bundle and publishes (or
-// replaces) it in the store, keyed by its manifest id.
+// PublishBuilt stores an already-validated, already-built bundle (publishes or
+// replaces it), keyed by its manifest id. The handler validates with
+// parseBundle and builds first, so a source that will not build is never stored.
 //
 // THE ID IS NOT CHECKED AGAINST THE NODE STORE, deliberately. An app replacing
 // a node of the same name is the normal case during the retirement, and the old
 // node has to keep serving everyone who still has it installed until an
 // operator takes it down by hand. Two tables, two ids, and the caller says
 // which store it is asking about.
-func PublishBundle(ctx context.Context, db dbExecutor, raw []byte) (BundleInfo, error) {
-	info, err := parseBundle(raw)
+func PublishBuilt(ctx context.Context, db dbExecutor, info BundleInfo, raw []byte, contract int, ready readycopy.Copy) error {
+	readyJSON, err := marshalCopy(ready)
 	if err != nil {
-		return BundleInfo{}, err
+		return err
 	}
-	if _, err := db.Exec(ctx, upsertSQL, info.ID, info.Name, info.Version, raw); err != nil {
-		return BundleInfo{}, fmt.Errorf("publish %s: %w", info.ID, err)
+	if _, err := db.Exec(ctx, upsertSQL, info.ID, info.Name, info.Version, raw, contract, readyJSON); err != nil {
+		return fmt.Errorf("publish %s: %w", info.ID, err)
 	}
-	return info, nil
+	return nil
+}
+
+// marshalCopy encodes a copy for the `ready` column, with Parts never nil so the
+// wire object always carries an array.
+func marshalCopy(c readycopy.Copy) ([]byte, error) {
+	if c.Parts == nil {
+		c.Parts = []string{}
+	}
+	b, err := json.Marshal(c)
+	if err != nil {
+		return nil, fmt.Errorf("encode ready copy: %w", err)
+	}
+	return b, nil
+}
+
+// readyStale decodes a stored copy and says whether it should be rebuilt: no
+// copy, a copy that will not decode, or one built by other rules or a different
+// compiler.
+func readyStale(raw []byte) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	var c readycopy.Copy
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return true
+	}
+	return readycopy.Stale(c)
+}
+
+// RebuildStale rebuilds the ready copy of every app whose source is kept and
+// whose copy is missing, unreadable or stale (or every such app when force).
+//
+// The item's STORED contract is used and never changed: the number belongs to
+// the publishing client. A build that fails is logged, counted, and leaves the
+// old copy exactly where it was, so a bad source never costs anyone a working
+// app. An item whose source was deleted is skipped, because there is nothing
+// left to build from.
+func RebuildStale(ctx context.Context, pool *pgxpool.Pool, force bool) (built, failed int, err error) {
+	type candidate struct {
+		id       string
+		contract int
+	}
+	rows, err := pool.Query(ctx, `SELECT id, contract, ready FROM apps WHERE source_deleted_at IS NULL ORDER BY id`)
+	if err != nil {
+		return 0, 0, fmt.Errorf("list apps to rebuild: %w", err)
+	}
+	var todo []candidate
+	for rows.Next() {
+		var c candidate
+		var ready json.RawMessage
+		if err := rows.Scan(&c.id, &c.contract, &ready); err != nil {
+			rows.Close()
+			return 0, 0, fmt.Errorf("scan app to rebuild: %w", err)
+		}
+		if force || readyStale(ready) {
+			todo = append(todo, c)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, 0, fmt.Errorf("iterate apps to rebuild: %w", err)
+	}
+
+	// Rows are closed before any build starts: a build can take a while and the
+	// connection should not be held for it.
+	for _, c := range todo {
+		if err := ctx.Err(); err != nil {
+			return built, failed, err
+		}
+		var bundle json.RawMessage
+		if err := pool.QueryRow(ctx, `SELECT bundle FROM apps WHERE id = $1 AND source_deleted_at IS NULL`, c.id).Scan(&bundle); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue // unpublished, or its source freed, since the list
+			}
+			logx.Warn("apps: rebuild %s: read source: %v", c.id, err)
+			failed++
+			continue
+		}
+		built1, berr := readycopy.Build(readycopy.App, bundle, c.contract, nil)
+		if berr != nil {
+			logx.Warn("apps: rebuild %s: %v", c.id, berr)
+			failed++
+			continue
+		}
+		readyJSON, merr := marshalCopy(built1)
+		if merr != nil {
+			logx.Warn("apps: rebuild %s: %v", c.id, merr)
+			failed++
+			continue
+		}
+		// Only if the source it was built from is still the source: a republish
+		// that landed mid-build has its own, newer copy and wins.
+		tag, uerr := pool.Exec(ctx, `UPDATE apps SET ready = $2 WHERE id = $1 AND bundle = $3::jsonb AND source_deleted_at IS NULL`, c.id, readyJSON, []byte(bundle))
+		if uerr != nil {
+			logx.Warn("apps: rebuild %s: store copy: %v", c.id, uerr)
+			failed++
+			continue
+		}
+		if tag.RowsAffected() > 0 {
+			built++
+		}
+	}
+	return built, failed, nil
 }
 
 // Unpublish removes an app from the store. Reports whether it existed.
@@ -216,6 +344,142 @@ func Unpublish(ctx context.Context, db dbExecutor, id string) (bool, error) {
 		return false, fmt.Errorf("unpublish %s: %w", id, err)
 	}
 	return tag.RowsAffected() > 0, nil
+}
+
+// ── admin data view ──────────────────────────────────────────────────────────
+//
+// The sizes follow the one definition every store uses: source_bytes is the
+// stored bundle's text length (0 once the source is deleted), ready_bytes the
+// compiled code's length, and the asset figures come from app_assets.
+
+// ErrItemNotFound is an admin action on an app that is not published.
+var ErrItemNotFound = errors.New("app not found")
+
+// ErrNoReadyCopy refuses to delete a source nobody could run without: the ready
+// copy is missing or stale, so the source is the only thing a rebuild has.
+var ErrNoReadyCopy = errors.New("no current ready copy")
+
+const adminItemsSQL = `
+SELECT a.id, a.name, a.version,
+       CASE WHEN a.source_deleted_at IS NULL THEN octet_length(a.bundle::text) ELSE 0 END,
+       COALESCE(octet_length(a.ready->>'code'), 0),
+       COALESCE(s.bytes, 0), COALESCE(s.n, 0),
+       a.ready IS NOT NULL, a.ready->>'wiring', a.ready->>'esbuild',
+       a.contract, a.source_deleted_at IS NOT NULL, a.updated_at
+FROM apps a
+LEFT JOIN (
+  SELECT app_id, SUM(size_bytes)::bigint AS bytes, COUNT(*)::int AS n
+  FROM app_assets GROUP BY app_id
+) s ON s.app_id = a.id
+ORDER BY a.name
+`
+
+// AdminItems lists every app with its sizes and what may be done to it.
+func AdminItems(ctx context.Context, db dbExecutor) ([]types.StoreItem, error) {
+	rows, err := db.Query(ctx, adminItemsSQL)
+	if err != nil {
+		return nil, fmt.Errorf("list app items: %w", err)
+	}
+	defer rows.Close()
+	out := []types.StoreItem{}
+	for rows.Next() {
+		var it types.StoreItem
+		var wiring, esb *string
+		var contract int
+		if err := rows.Scan(&it.ID, &it.Name, &it.Version, &it.SourceBytes, &it.ReadyBytes,
+			&it.AssetBytes, &it.AssetCount, &it.HasReady, &wiring, &esb,
+			&contract, &it.SourceDeleted, &it.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan app item: %w", err)
+		}
+		it.Kind = "apps"
+		it.Contract = &contract
+		it.ReadyStale = it.HasReady && storedStale(wiring, esb)
+		it.CanRebuild = !it.SourceDeleted
+		it.SourceDeletable = true
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// storedStale applies readycopy.Stale to the two fields the admin query lifts
+// out of the copy, so the listing never has to load the code itself.
+func storedStale(wiring, esbuild *string) bool {
+	if wiring == nil || esbuild == nil {
+		return true
+	}
+	return *wiring != strconv.Itoa(readycopy.Wiring) || *esbuild != readycopy.EsbuildVersion
+}
+
+const deleteSourceSQL = `
+WITH old AS (
+  SELECT octet_length(bundle::text) AS n FROM apps WHERE id = $1 AND source_deleted_at IS NULL
+)
+UPDATE apps
+SET bundle = jsonb_build_object('manifest', bundle->'manifest', 'files', '{}'::jsonb),
+    source_deleted_at = now()
+WHERE id = $1 AND source_deleted_at IS NULL AND ready IS NOT NULL
+RETURNING (SELECT n FROM old) - octet_length(bundle::text)
+`
+
+// DeleteSource frees an app's source and keeps only its ready copy. It refuses
+// when there would be nobody able to run it. Already deleted is a success that
+// frees nothing. The freeing is ONE statement, so source and flag never disagree.
+func DeleteSource(ctx context.Context, db dbExecutor, id string) (freed int64, err error) {
+	var deleted bool
+	var wiring, esb *string
+	err = db.QueryRow(ctx,
+		`SELECT source_deleted_at IS NOT NULL, ready->>'wiring', ready->>'esbuild' FROM apps WHERE id = $1`, id).
+		Scan(&deleted, &wiring, &esb)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrItemNotFound
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read app %s: %w", id, err)
+	}
+	if deleted {
+		return 0, nil
+	}
+	if storedStale(wiring, esb) {
+		return 0, ErrNoReadyCopy
+	}
+	err = db.QueryRow(ctx, deleteSourceSQL, id).Scan(&freed)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil // changed under us (republished or freed); nothing was freed here
+	}
+	if err != nil {
+		return 0, fmt.Errorf("delete source of %s: %w", id, err)
+	}
+	return freed, nil
+}
+
+// RemoveWithFreed unpublishes an app and its stored art, reporting the bytes
+// that went (source + ready copy + asset bytes, measured BEFORE deleting).
+// Idempotent like Unpublish: removed is false when nothing was there.
+func RemoveWithFreed(ctx context.Context, db dbExecutor, storage media.Store, id string) (removed bool, freed int64, err error) {
+	err = db.QueryRow(ctx, `
+SELECT (CASE WHEN a.source_deleted_at IS NULL THEN octet_length(a.bundle::text) ELSE 0 END)::bigint
+     + COALESCE(octet_length(a.ready->>'code'), 0)
+     + COALESCE((SELECT SUM(size_bytes) FROM app_assets WHERE app_id = a.id), 0)::bigint
+FROM apps a WHERE a.id = $1`, id).Scan(&freed)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, 0, nil
+	}
+	if err != nil {
+		return false, 0, fmt.Errorf("measure app %s: %w", id, err)
+	}
+	removed, err = Unpublish(ctx, db, id)
+	if err != nil {
+		return false, 0, err
+	}
+	if removed && storage != nil {
+		if err := storage.RemovePrefix(ctx, AssetKey(id, "")); err != nil {
+			logx.Error("apps: remove assets %s: %v", id, err)
+		}
+	}
+	if !removed {
+		freed = 0
+	}
+	return removed, freed, nil
 }
 
 // ── assets ───────────────────────────────────────────────────────────────────

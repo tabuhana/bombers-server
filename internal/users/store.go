@@ -33,6 +33,20 @@ const (
 	pgUniqueViolation = "23505"
 )
 
+// TouchLastSeen stamps when somebody was last around. It is called from the
+// presence hook, which fires when a user's first socket arrives and when their
+// last one leaves, so the stored date is the latest of those two moments.
+//
+// ONE OVERWRITTEN DATE, NEVER A LOG: a history of when a person was at their
+// computer is a surveillance feature, which presence deliberately refuses to be.
+// Whether they are around right now comes from the notify hub, not from here.
+func TouchLastSeen(ctx context.Context, pool *pgxpool.Pool, userID string) error {
+	if _, err := pool.Exec(ctx, `UPDATE users SET last_seen_at = now() WHERE id = $1`, userID); err != nil {
+		return fmt.Errorf("touch last seen: %w", err)
+	}
+	return nil
+}
+
 const insertUserSQL = `
 INSERT INTO users (id, username, username_canonical, password_hash, friend_code)
 VALUES ($1, $2, $3, $4, $5)

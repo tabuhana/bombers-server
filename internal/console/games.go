@@ -3,14 +3,47 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/tabuhana/bombers-server/internal/activities"
+	"github.com/tabuhana/bombers-server/internal/apps"
+	"github.com/tabuhana/bombers-server/internal/engines"
+	"github.com/tabuhana/bombers-server/internal/readycopy"
 )
+
+// engineTypes answers the type of an engine this server holds, over the console's
+// own pool: what a game's ready copy is built against.
+func (c *Console) engineTypes(ctx context.Context, id string) (string, bool, error) {
+	return engines.TypeOf(ctx, c.pool, id)
+}
+
+// runRebuild rebuilds every app and game ready copy from its kept source.
+// Builds can take a while, so it runs under its own generous deadline rather
+// than the console's short per-command one.
+func runRebuild(_ context.Context, c *Console, _ []string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	built, failed, err := apps.RebuildStale(ctx, c.pool, true)
+	if err != nil {
+		return fmt.Errorf("apps: %w", err)
+	}
+	fmt.Fprintf(c.out, "  apps: built %d, failed %d\n", built, failed)
+
+	built, failed, err = activities.RebuildStale(ctx, c.pool, true, c.engineTypes)
+	if err != nil {
+		return fmt.Errorf("games: %w", err)
+	}
+	fmt.Fprintf(c.out, "  games: built %d, failed %d\n", built, failed)
+	return nil
+}
 
 // Publishing games from the console — the same operator-curated model as the
 // node store, extended for the one thing games have that nodes don't: assets.
@@ -89,9 +122,24 @@ func runUnpublishGame(ctx context.Context, c *Console, args []string) error {
 
 func runPublishGame(ctx context.Context, c *Console, args []string) error {
 	if len(args) == 0 {
-		fmt.Fprintln(c.out, "  usage: publish-game <folder>")
+		fmt.Fprintln(c.out, "  usage: publish-game <folder> [--contract N]")
 		fmt.Fprintln(c.out, "  the folder holds manifest.json, source files, and an optional assets/ folder")
+		fmt.Fprintln(c.out, "  --contract is the publishing client's number (1 to 1000000), default 1; the game is built first and nothing is stored if it won't build")
 		return nil
+	}
+	// ONLY `--contract N` is the contract: a folder whose name ends in a number
+	// stays a folder.
+	contract := 1
+	if len(args) >= 2 && args[len(args)-2] == "--contract" {
+		n, cerr := strconv.Atoi(args[len(args)-1])
+		if cerr != nil || n < 1 || n > 1_000_000 {
+			return fmt.Errorf("--contract needs an integer from 1 to 1000000")
+		}
+		contract = n
+		args = args[:len(args)-2]
+	}
+	if len(args) == 0 {
+		return fmt.Errorf("usage: publish-game <folder> [--contract N]")
 	}
 	dir := strings.Trim(strings.Join(args, " "), `"`)
 	info, err := os.Stat(dir)
@@ -133,8 +181,30 @@ func runPublishGame(ctx context.Context, c *Console, args []string) error {
 		return fmt.Errorf("build bundle: %w", err)
 	}
 
+	// BUILD BEFORE STORING, as the HTTP publish does: a game that won't build is
+	// refused and nothing is stored.
+	built, err := readycopy.Build(readycopy.Game, bundle, contract, func(id string) (string, bool, error) {
+		return c.engineTypes(ctx, id)
+	})
+	if err != nil {
+		var be *readycopy.BuildError
+		if errors.As(err, &be) {
+			fmt.Fprintln(c.out, "  the game won't build — nothing was stored:")
+			for _, m := range be.Messages {
+				fmt.Fprintf(c.out, "    %s\n", m)
+			}
+			return nil
+		}
+		return fmt.Errorf("build %s: %w", manifest.ID, err)
+	}
+	ready, err := activities.MarshalCopy(built)
+	if err != nil {
+		return err
+	}
+
 	if err := activities.Upsert(ctx, c.pool, activities.Record{
 		ID: manifest.ID, Name: manifest.Name, Version: manifest.Version, Bundle: bundle,
+		Contract: contract, Ready: ready,
 	}); err != nil {
 		return err
 	}

@@ -7,6 +7,7 @@ require github.com/go-chi/chi/v5 v5.2.5
 require (
 	github.com/charmbracelet/huh v1.0.0
 	github.com/coder/websocket v1.8.15
+	github.com/evanw/esbuild v0.28.1
 	github.com/fergusstrange/embedded-postgres v1.34.0
 	github.com/go-chi/cors v1.2.2
 	github.com/golang-jwt/jwt/v5 v5.3.1

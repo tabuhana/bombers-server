@@ -173,10 +173,24 @@ func binaryName() string {
 // working binary (and on Unix, renaming over a RUNNING binary is fine — the
 // running process keeps its own inode).
 func buildInto(source, target string) error {
+	tmp := stagedPath(target)
+	if err := buildStaged(source, tmp); err != nil {
+		return err
+	}
+	return installStaged(tmp, target)
+}
+
+// stagedPath is where a built-but-not-installed binary waits: beside the real one.
+func stagedPath(target string) string { return target + ".new" }
+
+// buildStaged compiles the checkout at `source` to `tmp` and stops there. It is
+// the first half of buildInto, split out so `bombers update` can build (and test)
+// while the old server is still running and install the result later. A failed
+// build removes `tmp`.
+func buildStaged(source, tmp string) error {
 	if _, err := exec.LookPath("go"); err != nil {
 		return fmt.Errorf("the Go toolchain isn't on PATH, so the server can't be built")
 	}
-	tmp := target + ".new"
 	cmd := exec.Command("go", "build", "-o", tmp, "./cmd/bombers")
 	cmd.Dir = source
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
@@ -189,6 +203,12 @@ func buildInto(source, target string) error {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("making it executable: %w", err)
 	}
+	return nil
+}
+
+// installStaged puts a staged binary over the target and removes the staged
+// file. It is the second half of buildInto.
+func installStaged(tmp, target string) error {
 	if err := os.Rename(tmp, target); err != nil {
 		// A cross-device rename fails; fall back to a copy.
 		if cerr := copyFile(tmp, target); cerr != nil {

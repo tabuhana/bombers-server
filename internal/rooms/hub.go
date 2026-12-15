@@ -881,6 +881,28 @@ func (h *Hub) Reap(now time.Time, grace time.Duration) int {
 	return len(ending)
 }
 
+// Sockets reports how many members are connected across every live room (the
+// admin status surface). The rooms are copied out under the hub's lock and each
+// is asked under its own, so the two locks are never held together.
+func (h *Hub) Sockets() int {
+	h.mu.Lock()
+	live := make([]*Room, 0, len(h.rooms))
+	for _, r := range h.rooms {
+		live = append(live, r)
+	}
+	h.mu.Unlock()
+
+	n := 0
+	for _, r := range live {
+		r.mu.Lock()
+		if !r.closed {
+			n += len(r.members)
+		}
+		r.mu.Unlock()
+	}
+	return n
+}
+
 // Count reports how many rooms are live (status/console surface).
 func (h *Hub) Count() int {
 	h.mu.Lock()

@@ -117,6 +117,10 @@ func (h *Handler) authFromToken(ctx context.Context, token string) (memberIdenti
 	return memberIdentity{UserID: userID, Username: h.username(ctx, userID)}, nil
 }
 
+// Sockets reports how many members are connected across every live room (the
+// admin status surface).
+func (h *Handler) Sockets() int { return h.hub.Sockets() }
+
 // StartReaper runs the empty-room sweep until ctx is cancelled. main owns the
 // lifetime; the hub itself stays passive.
 func (h *Handler) StartReaper(ctx context.Context) {

@@ -1,0 +1,13 @@
+{
+  "kind": "app",
+  "manifest": {
+    "id": "fixture-non-ascii",
+    "name": "Café — 日本 ✓",
+    "version": "1.0.0",
+    "description": "Written in café — 日本 ✓",
+    "requiresApp": "0.4.0"
+  },
+  "files": {
+    "screen.jsx": "import { Stack } from 'bombers/ui';\n\nconst WORDS = 'café — 日本 ✓';\n\nexport function screen() {\n  return (\n    <Stack>\n      <h1>{WORDS}</h1>\n      <p title=\"café — 日本 ✓\">Thé ✓ — ok</p>\n    </Stack>\n  );\n}\n"
+  }
+}

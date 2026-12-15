@@ -1,0 +1,16 @@
+{
+  "kind": "game",
+  "manifest": {
+    "id": "fixture-engine-part",
+    "name": "Engine Part Fixture",
+    "version": "1.0.0",
+    "requiresApp": "0.4.0",
+    "requiresEngine": { "id": "engine-2d", "version": "1.6.0" },
+    "modes": ["solo"]
+  },
+  "engine": { "id": "engine-2d", "type": "2d" },
+  "files": {
+    "index.tsx": "import { defineGame } from 'bombers';\nimport { createWorld } from 'bombers/engine/2d';\nimport { step } from 'bombers/engine/2d/physics';\nimport { body } from './body';\n\ntype State = { x: number };\n\nexport default defineGame({\n  modes: ['solo'],\n  start(ctx) {\n    const world = createWorld(ctx);\n    const state: State = { x: body().x };\n    ctx.frame((dt: number) => {\n      step(world, dt);\n      state.x += dt;\n    });\n  },\n});\n",
+    "body.ts": "import { step } from 'bombers/engine/2d/physics';\n\nexport function body(): { x: number; step: typeof step } {\n  return { x: 0, step };\n}\n"
+  }
+}

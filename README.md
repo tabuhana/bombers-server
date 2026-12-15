@@ -137,7 +137,8 @@ and nobody has to re-enter anything.
 | `bombers restart` | Stop it and start it again — the command to use after `bombers update` |
 | `bombers status` | Is it running, and where are its logs |
 | `bombers logs [lines]` | Tail the background server's log |
-| `bombers update` | After a `git pull`: rebuild and migrate. Does not serve |
+| `bombers update` | Pull, build and run the database tests. The server may be running; changes nothing live |
+| `bombers update apply` | Migrate and swap in the tested build. The server must be stopped |
 | `bombers doctor` | Check the local setup for problems (exits 1 on any failure) |
 | `bombers console` | Admin console against a headless/service server — same DB, separate process |
 | `bombers service …` | Register as an OS background service (see below) |
@@ -146,16 +147,61 @@ and nobody has to re-enter anything.
 
 ### After a `git pull`
 
+An update is two commands, so the slow part never adds to downtime:
+
 ```bash
-bombers update
+bombers update          # the server can stay RUNNING
+sudo systemctl stop BombersServer      # (or `bombers stop`)
+bombers update apply    # needs the server stopped; takes seconds
+sudo systemctl start BombersServer     # (or `bombers start`)
 ```
 
-**Stop the server first** — `update` refuses while it's running, since migrating
-needs the database and a running server already holds it.
+**`bombers update`** pulls the checkout it recorded at install time and builds the
+new binary beside the installed one (`<binary>.new`) without installing it. Then
+it runs the **database tests** against throwaway databases on your Postgres
+(`bombers_test_<random>`, created and dropped by the tests; the live database is
+never touched, and any left behind by a crash are swept before and after). With
+the embedded Postgres it uses the running server's own database server; the
+`bombers` user there can create databases. With your own Postgres, the user in
+`DATABASE_URL` needs `ALTER ROLE <user> CREATEDB;`.
 
-It pulls the checkout it recorded at install time, rebuilds from it, then applies pending
-migrations from that same checkout — so it works from any directory. It does not
-start the server; that stays a separate act. Start it again with `bombers start`.
+- **If the tests pass** you see `Update ready: built, and N database tests
+  passed.` and the three commands to finish. A small record beside the staged
+  binary (`<binary>.new.json`) notes the commit that was tested.
+- **If they fail** the test output is shown, the staged binary is deleted and you
+  see `The update stopped` and `Nothing was changed. The running server is
+  untouched`. Fix it, push, and run `bombers update` again.
+
+**`bombers update apply`** refuses while the server is running. It also refuses
+when nothing is staged, or when the checkout moved since the tests ran (run
+`bombers update` again: untested code is never applied) or has uncommitted
+changes. A database test that skips counts as a failure. Otherwise it applies
+pending migrations from the checkout, then swaps the binary in and deletes the
+record. If the migration fails the binary is left as it was and the staged build
+is kept so you can retry. It does not start the server.
+
+The database tests are the `TestDB...` tests in the packages listed in
+`dbTestPackages` (`cmd/bombers/update.go`). Locally they skip unless
+`BOMBERS_TEST_DATABASE_URL` points at a Postgres you may create databases on.
+
+With no install record (a binary that was never `bombers install`ed) there is no
+checkout to build or test: `bombers update` only migrates with the binary's own
+migrations, with the server stopped, and says so.
+
+**The first update from a binary older than 2026-12-15** has to be run by the NEW
+code. The installed binary doesn't know these two steps: its `bombers update`
+would pull, build and migrate the old way, with no tests. So, once, run the new
+code straight from the checkout:
+
+```bash
+cd ~/bombers-server && git pull --ff-only
+go run ./cmd/bombers update             # the server can stay RUNNING
+sudo systemctl stop BombersServer
+go run ./cmd/bombers update apply       # installs the tested build over the old binary
+sudo systemctl start BombersServer
+```
+
+After that the installed binary is the new one, and the plain commands above work.
 
 ### Start on boot
 
@@ -178,8 +224,8 @@ Also: `service stop | restart | status | uninstall`. Run `bombers setup` first �
 a service has no terminal to answer the wizard on, so it refuses to start with an
 incomplete config.
 
-After a `git pull` the routine is `bombers update` (rebuild and migrate) then
-`bombers restart`. Use `bombers service restart` **only** if you actually
+After a `git pull` the routine is `bombers update`, then stop, `bombers update apply`
+and start (see above), or `bombers restart` after the apply. Use `bombers service restart` **only** if you actually
 registered a systemd unit — it talks to systemd, so otherwise it asks for a root
 password and then fails to restart something that was never registered.
 

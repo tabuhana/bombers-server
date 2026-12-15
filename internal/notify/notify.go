@@ -245,6 +245,18 @@ func (h *Hub) Listening(userID string) bool {
 	return len(h.byUser[userID]) > 0
 }
 
+// Sockets reports how many connections are open in total, across every user
+// (the admin status surface).
+func (h *Hub) Sockets() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	n := 0
+	for _, set := range h.byUser {
+		n += len(set)
+	}
+	return n
+}
+
 // ConnectedAmong answers for a list in one pass under one lock, because the
 // caller is a friends list and asking per id would be a lock acquisition each.
 // Ids with nothing open are ABSENT from the map rather than false, so a caller

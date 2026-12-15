@@ -1,6 +1,7 @@
 package activities
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"github.com/tabuhana/bombers-server/internal/httpx"
 	"github.com/tabuhana/bombers-server/internal/logx"
 	"github.com/tabuhana/bombers-server/internal/media"
+	"github.com/tabuhana/bombers-server/internal/readycopy"
 )
 
 // The HTTP surface: browse the catalogue, download a game, fetch its assets —
@@ -36,6 +38,8 @@ const (
 	errBundleTooLarge   = "bundle_too_large"
 	errAssetTooLarge    = "asset_too_large"
 	errNoMediaStore     = "no_media_store"
+	errInvalidContract  = "invalid_contract"
+	errWontBuild        = "wont_build"
 )
 
 // AssetLimit caps one uploaded file. Matches what the desktop client refuses to
@@ -45,10 +49,33 @@ const AssetLimit = 8 << 20 // 8 MiB
 type Handler struct {
 	pool    *pgxpool.Pool
 	storage media.Store
+	// engineTypes answers the type of an engine this server holds, which a game's
+	// ready copy is built against. Injected by main (this domain does not import
+	// engines); nil means no engine can be looked up, and a game that requires one
+	// then will not build.
+	engineTypes func(ctx context.Context, id string) (string, bool, error)
 }
 
 func NewHandler(pool *pgxpool.Pool, storage media.Store) *Handler {
 	return &Handler{pool: pool, storage: storage}
+}
+
+// SetEngineTypes wires the engine lookup a game's build needs.
+func (h *Handler) SetEngineTypes(fn func(ctx context.Context, id string) (string, bool, error)) {
+	h.engineTypes = fn
+}
+
+// engineTypeFunc is the lookup as the builder wants it, bound to one request.
+func (h *Handler) engineTypeFunc(ctx context.Context) readycopy.EngineTypeFunc {
+	return engineTypeFunc(ctx, h.engineTypes)
+}
+
+// engineTypeFunc binds a context-taking lookup to one context; nil stays nil.
+func engineTypeFunc(ctx context.Context, fn func(ctx context.Context, id string) (string, bool, error)) readycopy.EngineTypeFunc {
+	if fn == nil {
+		return nil
+	}
+	return func(id string) (string, bool, error) { return fn(ctx, id) }
 }
 
 // catalogEntry is the listing shape: enough to render a library row and decide
@@ -81,6 +108,8 @@ type catalogEntry struct {
 	// `requiresApp`. Omitted when the game declares none, or declares one with no
 	// id, so everything published before the field existed lists unchanged.
 	RequiresEngine *engineFloor `json:"requires_engine,omitempty"`
+	// Contract is the number the publishing client sent with this version.
+	Contract int `json:"contract"`
 }
 
 // engineFloor names the engine a game needs and the oldest version of it that
@@ -124,7 +153,7 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 
 	out := make([]catalogEntry, 0, len(records))
 	for _, rec := range records {
-		entry := catalogEntry{ID: rec.ID, Name: rec.Name, Version: rec.Version}
+		entry := catalogEntry{ID: rec.ID, Name: rec.Name, Version: rec.Version, Contract: rec.Contract}
 
 		// The download size matters here: a game with art is a real download,
 		// and the library should say so before you commit to it. The same query
@@ -215,7 +244,16 @@ func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(`{"bundle":`))
 	_, _ = w.Write(rec.Bundle)
 	_, _ = w.Write([]byte(`,`))
-	_, _ = w.Write(payload[1:]) // drop the opening brace, keep "assets":[…]}
+	if len(rec.Ready) == 0 {
+		_, _ = w.Write(payload[1:]) // drop the opening brace, keep "assets":[…]}
+		return
+	}
+	// The compiled copy rides at the top level beside the bundle, and is absent
+	// (not null) when the game has none yet.
+	_, _ = w.Write(payload[1 : len(payload)-1])
+	_, _ = w.Write([]byte(`,"ready":`))
+	_, _ = w.Write(rec.Ready)
+	_, _ = w.Write([]byte(`}`))
 }
 
 // Asset → GET /activities/{id}/assets/* : the bytes, streamed THROUGH the
@@ -289,6 +327,14 @@ func (h *Handler) Publish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The contract is the PUBLISHING client's number; it rides in the body and is
+	// taken off before the source is judged or stored.
+	raw, contract, err := readycopy.SplitContract(raw)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, errInvalidContract)
+		return
+	}
+
 	var body struct {
 		Manifest struct {
 			ID      string `json:"id"`
@@ -320,7 +366,30 @@ func (h *Handler) Publish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := Upsert(r.Context(), h.pool, Record{ID: id, Name: name, Version: version, Bundle: raw}); err != nil {
+	// BUILD BEFORE STORING: a source that will not build is refused and nothing
+	// is written.
+	built, err := readycopy.Build(readycopy.Game, raw, contract, h.engineTypeFunc(r.Context()))
+	if err != nil {
+		var be *readycopy.BuildError
+		if errors.As(err, &be) {
+			httpx.WriteJSON(w, http.StatusUnprocessableEntity, map[string]string{
+				"error":   errWontBuild,
+				"message": be.Error(),
+			})
+			return
+		}
+		logx.Error("activities: build %s: %v", id, err)
+		httpx.WriteError(w, http.StatusInternalServerError, "could not build activity")
+		return
+	}
+	ready, err := MarshalCopy(built)
+	if err != nil {
+		logx.Error("activities: encode copy %s: %v", id, err)
+		httpx.WriteError(w, http.StatusInternalServerError, "could not publish activity")
+		return
+	}
+
+	if err := Upsert(r.Context(), h.pool, Record{ID: id, Name: name, Version: version, Bundle: raw, Contract: contract, Ready: ready}); err != nil {
 		logx.Error("activities: publish %s: %v", id, err)
 		httpx.WriteError(w, http.StatusInternalServerError, "could not publish activity")
 		return

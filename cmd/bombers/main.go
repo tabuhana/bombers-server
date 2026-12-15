@@ -28,6 +28,7 @@ import (
 
 	"github.com/tabuhana/bombers-server/internal/activities"
 	"github.com/tabuhana/bombers-server/internal/admin"
+	"github.com/tabuhana/bombers-server/internal/adminapi"
 	"github.com/tabuhana/bombers-server/internal/apitokens"
 	"github.com/tabuhana/bombers-server/internal/apps"
 	"github.com/tabuhana/bombers-server/internal/auth"
@@ -37,9 +38,11 @@ import (
 	"github.com/tabuhana/bombers-server/internal/embeddedpg"
 	"github.com/tabuhana/bombers-server/internal/engines"
 	"github.com/tabuhana/bombers-server/internal/friends"
+	"github.com/tabuhana/bombers-server/internal/installs"
 	"github.com/tabuhana/bombers-server/internal/logx"
 	"github.com/tabuhana/bombers-server/internal/media"
 	"github.com/tabuhana/bombers-server/internal/messaging"
+	"github.com/tabuhana/bombers-server/internal/metrics"
 	"github.com/tabuhana/bombers-server/internal/migrate"
 	"github.com/tabuhana/bombers-server/internal/noderecords"
 	"github.com/tabuhana/bombers-server/internal/nodes"
@@ -171,7 +174,7 @@ Commands:
   logs       Print the tail of the background server's log (logs [lines])
   setup      Configure the database + media and migrate — re-run any time to change it
   doctor     Check the local setup for problems
-  update     After a git pull: rebuild and migrate — does not serve
+  update     Pull, build and test against a real database (the server may be running); then 'update apply' (server stopped) migrates and swaps the binary
   console    Open the admin console against a running server (users, status, node store)
   backup     Write everything to one portable file (database + media)
   restore    Put a backup file back — REPLACES what's on this server
@@ -470,6 +473,12 @@ func buildAndServe() (*app, error) {
 	// (the same seam the fan-out is) and voids the invite if it fails.
 	roomsHandler := rooms.NewHandler(pool, issuer, notifyHub.SendMany, messagingHandler.MintInvite)
 	activitiesHandler := activities.NewHandler(pool, storage)
+	// A game's ready copy is built against the type of the engine it requires; the
+	// lookup is handed in so activities never imports engines.
+	engineTypes := func(ctx context.Context, id string) (string, bool, error) {
+		return engines.TypeOf(ctx, pool, id)
+	}
+	activitiesHandler.SetEngineTypes(engineTypes)
 	packsHandler := packs.NewHandler(pool, storage)
 	releasesHandler := releases.NewHandler(pool, storage)
 	patchNotesHandler := patchnotes.NewHandler(pool)
@@ -486,6 +495,13 @@ func buildAndServe() (*app, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		presenceHandler.Moved(ctx, userID)
+		// The same two moments stamp "last seen": a user's first socket arriving and
+		// their last one going, so the stored date is the latest of those. One
+		// overwritten date, never a log. Best effort: the admin's view is not worth
+		// failing a connection over.
+		if err := users.TouchLastSeen(ctx, pool, userID); err != nil {
+			logx.Warn("users: %v", err)
+		}
 	})
 	tokensHandler := apitokens.NewHandler(pool)
 	// RequireAuth now accepts an API token as well as a session JWT. Wired here
@@ -493,8 +509,14 @@ func buildAndServe() (*app, error) {
 	issuer.SetTokenResolver(tokensHandler)
 
 	r := chi.NewRouter()
+	// The request counter is FIRST, outside the deadline, so what it times is what
+	// the caller waited. A WebSocket upgrade is skipped inside it.
+	requestMetrics := metrics.New()
+	r.Use(requestMetrics.Middleware)
 	dl := deadline.New(deadline.Default)
 	r.Use(dl.Middleware)
+	installsHandler := installs.NewHandler(pool)
+	startedAt := time.Now()
 	allowedOrigins := corsOrigins(cfg.CorsAllowedOrigin)
 	logx.Info("allowing browser origins: %s", strings.Join(allowedOrigins, ", "))
 	r.Use(cors.Handler(cors.Options{
@@ -622,6 +644,24 @@ func buildAndServe() (*app, error) {
 		// Token scope: changing the friend graph. In a file of its own so the
 		// test can mount exactly what main mounts.
 		registerFriendWrites(r, friendsHandler)
+		// What this device has installed, so the admin can show an install count per
+		// item. Writing the record is a store action, so it rides the store:write
+		// scope (a session passes). The item need not exist: an uninstall after a
+		// delete must still work.
+		r.Group(func(r chi.Router) {
+			r.Use(apitokens.RequireScope(apitokens.StoreWrite))
+			r.Put("/me/installs/{device}", installsHandler.ReplaceDevice)
+			r.Put("/me/installs/{device}/{kind}/{id}", installsHandler.PutItem)
+			r.Delete("/me/installs/{device}/{kind}/{id}", installsHandler.DeleteItem)
+		})
+		// THE OPERATOR'S DATA VIEW: status, usage, users and the items in every
+		// store. Session only (a token must never reach the operator's view), then
+		// admin. Everything it needs from other domains is handed in as funcs.
+		r.Group(func(r chi.Router) {
+			r.Use(apitokens.SessionOnly)
+			r.Use(admin.RequireAdmin(pool))
+			adminapi.New(buildAdminDeps(pool, storage, cfg, notifyHub, roomsHandler, requestMetrics, startedAt)).Mount(r)
+		})
 		r.Put("/me/profile", profilesHandler.UpdateMine)
 		// Your status AND your heartbeat, in one write: two calls that must
 		// agree are two calls that can disagree.
@@ -751,7 +791,6 @@ func buildAndServe() (*app, error) {
 	defer stopReaper()
 	roomsHandler.StartReaper(reaperCtx)
 
-	startedAt := time.Now()
 	// The connection half of the Quick class; Transfer and Live move these per route.
 	srv := &http.Server{
 		Addr:              cfg.Host + ":" + cfg.Port,
@@ -776,6 +815,26 @@ func buildAndServe() (*app, error) {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logx.Fatal("http server: %v", err)
 		}
+	}()
+
+	// READY COPIES: build whatever is missing or stale from the kept sources, in
+	// the background, so a deploy that changes the compile rules (or the compiler)
+	// heals itself. It never blocks startup and is never fatal: a failure is a
+	// logged line and the old copy stays. A server that is stopping mid-build
+	// simply cancels it (the pool closing fails the next query).
+	go func() {
+		rebuildCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		built, failed, err := apps.RebuildStale(rebuildCtx, pool, false)
+		if err != nil {
+			logx.Warn("ready copies: apps rebuild stopped: %v", err)
+		}
+		logx.Info("ready copies: apps built %d, failed %d", built, failed)
+		built, failed, err = activities.RebuildStale(rebuildCtx, pool, false, engineTypes)
+		if err != nil {
+			logx.Warn("ready copies: games rebuild stopped: %v", err)
+		}
+		logx.Info("ready copies: games built %d, failed %d", built, failed)
 	}()
 
 	return &app{srv: srv, pool: pool, storage: storage, epg: epg, startedAt: startedAt, host: cfg.Host, port: cfg.Port}, nil

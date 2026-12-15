@@ -35,6 +35,7 @@ import (
 	"github.com/tabuhana/bombers-server/internal/httpx"
 	"github.com/tabuhana/bombers-server/internal/logx"
 	"github.com/tabuhana/bombers-server/internal/media"
+	"github.com/tabuhana/bombers-server/internal/readycopy"
 )
 
 const (
@@ -45,6 +46,8 @@ const (
 	errAssetTooLarge    = "asset_too_large"
 	errBundleTooLarge   = "bundle_too_large"
 	errNoMediaStore     = "no_media_store"
+	errInvalidContract  = "invalid_contract"
+	errWontBuild        = "wont_build"
 )
 
 type Handler struct {
@@ -74,6 +77,8 @@ type catalogResponse struct {
 	// `requiresApp`. The client refuses to install or update onto anything
 	// older and says so. Empty means no floor.
 	RequiresApp string `json:"requires_app,omitempty"`
+	// Contract is the number the publishing client sent with this version.
+	Contract int `json:"contract"`
 }
 
 // List → GET /apps : the store catalog. An empty store is a 200 with an empty
@@ -96,6 +101,7 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 			Tags:        e.Tags,
 			UpdatedAt:   e.UpdatedAt,
 			RequiresApp: e.RequiresApp,
+			Contract:    e.Contract,
 		}
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"apps": out})
@@ -112,7 +118,7 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 // from the first line it served.)
 func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 	id := appID(r)
-	bundle, err := Bundle(r.Context(), h.pool, id)
+	bundle, ready, err := BundleAndReady(r.Context(), h.pool, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		httpx.WriteError(w, http.StatusNotFound, errAppNotFound)
 		return
@@ -131,19 +137,56 @@ func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(withAssets(bundle, assets))
+	extras := []extraKey{}
+	if payload, merr := json.Marshal(assets); merr == nil {
+		extras = append(extras, extraKey{"assets", payload})
+	}
+	// `ready` is the compiled copy built at publish time; absent (not null)
+	// when the app has none yet, so a client falls back to compiling itself.
+	if len(ready) > 0 {
+		extras = append(extras, extraKey{"ready", ready})
+	}
+	_, _ = w.Write(spliceKeys(bundle, extras))
 }
 
-// withAssets adds one key to a bundle object without re-encoding what is in it.
+// extraKey is one key to add to a bundle object; Value is already JSON.
+type extraKey struct {
+	Key   string
+	Value json.RawMessage
+}
+
+// withAssets adds the asset manifest to a bundle object without re-encoding
+// what is in it.
+func withAssets(bundle json.RawMessage, assets []Asset) []byte {
+	payload, err := json.Marshal(assets)
+	if err != nil {
+		return bundle
+	}
+	return spliceKeys(bundle, []extraKey{{"assets", payload}})
+}
+
+// spliceKeys adds keys to a bundle object without re-encoding what is in it.
 //
 // A bundle that is not a JSON object comes back UNTOUCHED rather than wrapped or
 // refused: `parseBundle` means that cannot happen on the way in, and a reader
 // that invented a shape for an unparseable row would be the one place a store
 // read could lie about what was published.
-func withAssets(bundle json.RawMessage, assets []Asset) []byte {
-	payload, err := json.Marshal(map[string]any{"assets": assets})
-	if err != nil {
+func spliceKeys(bundle json.RawMessage, extras []extraKey) []byte {
+	if len(extras) == 0 {
 		return bundle
+	}
+	var tail []byte
+	for i, e := range extras {
+		k, err := json.Marshal(e.Key)
+		if err != nil {
+			return bundle
+		}
+		if i > 0 {
+			tail = append(tail, ',')
+		}
+		tail = append(tail, k...)
+		tail = append(tail, ':')
+		tail = append(tail, e.Value...)
 	}
 	body := []byte(strings.TrimSpace(string(bundle)))
 	if len(body) < 2 || body[0] != '{' || body[len(body)-1] != '}' {
@@ -151,12 +194,13 @@ func withAssets(bundle json.RawMessage, assets []Asset) []byte {
 	}
 	// An empty object has nothing to put a comma after.
 	if len(strings.TrimSpace(string(body[1:len(body)-1]))) == 0 {
-		return payload
+		return append(append([]byte{'{'}, tail...), '}')
 	}
-	out := make([]byte, 0, len(body)+len(payload))
+	out := make([]byte, 0, len(body)+len(tail)+2)
 	out = append(out, body[:len(body)-1]...)
 	out = append(out, ',')
-	out = append(out, payload[1:]...) // drop the opening brace, keep "assets":[…]}
+	out = append(out, tail...)
+	out = append(out, '}')
 	return out
 }
 
@@ -337,11 +381,39 @@ func (h *Handler) Publish(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusRequestEntityTooLarge, errBundleTooLarge)
 		return
 	}
-	info, err := PublishBundle(r.Context(), h.pool, raw)
+	// The contract is the PUBLISHING client's number; it rides in the body and is
+	// taken off before the source is judged or stored.
+	stripped, contract, err := readycopy.SplitContract(raw)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, errInvalidContract)
+		return
+	}
+	info, err := parseBundle(stripped)
 	if err != nil {
 		// parseBundle's failures are all "your bundle is wrong" — report the
 		// reason, since the operator is the one who can fix it.
 		httpx.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// BUILD BEFORE STORING: a source that will not build is refused and nothing
+	// is written, so the store never holds an app no client could run.
+	ready, err := readycopy.Build(readycopy.App, stripped, contract, nil)
+	if err != nil {
+		var be *readycopy.BuildError
+		if errors.As(err, &be) {
+			httpx.WriteJSON(w, http.StatusUnprocessableEntity, map[string]string{
+				"error":   errWontBuild,
+				"message": be.Error(),
+			})
+			return
+		}
+		logx.Error("apps: build %s: %v", info.ID, err)
+		httpx.WriteError(w, http.StatusInternalServerError, "could not build app")
+		return
+	}
+	if err := PublishBuilt(r.Context(), h.pool, info, stripped, contract, ready); err != nil {
+		logx.Error("apps: publish %s: %v", info.ID, err)
+		httpx.WriteError(w, http.StatusInternalServerError, "could not publish app")
 		return
 	}
 	// REPUBLISHING STARTS THE ASSET FOLDER OVER, so a file removed from the app

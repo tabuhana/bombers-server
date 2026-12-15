@@ -139,6 +139,22 @@ func (s *Storage) RemovePrefix(ctx context.Context, prefix string) error {
 	return nil
 }
 
+// SizeOfPrefix sums the bytes and counts the objects under a key prefix (pass ""
+// for the whole bucket). Admin usage only; it is not part of Store, so the test
+// fakes that implement Store need not know it exists.
+func (s *Storage) SizeOfPrefix(ctx context.Context, prefix string) (int64, int, error) {
+	var total int64
+	var count int
+	for obj := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
+		if obj.Err != nil {
+			return 0, 0, fmt.Errorf("list objects: %w", obj.Err)
+		}
+		total += obj.Size
+		count++
+	}
+	return total, count, nil
+}
+
 // ListObjects returns every key under a prefix (pass "" for the whole bucket).
 //
 // Only backup needs this, and it needs it for the obvious reason: you cannot
