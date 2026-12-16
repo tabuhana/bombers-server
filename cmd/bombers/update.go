@@ -47,6 +47,7 @@ var dbTestPackages = []string{
 	"./cmd/bombers",
 	"./internal/activities",
 	"./internal/apps",
+	"./internal/bugreports",
 	"./internal/engines",
 	"./internal/installs",
 	"./internal/migrate",
@@ -108,11 +109,17 @@ func runUpdate(args []string) {
 	}
 	fmt.Println()
 	fmt.Printf("Update ready: built, and %d database tests passed.\n", tests)
-	fmt.Println("The running server was not touched. To finish, stop it, apply, and start it:")
+	// One line, as root, with `;` between the three steps and not `&&`: a failed
+	// apply leaves the old binary and the old schema (each migration rolls back,
+	// the swap never happens), so starting again is always safe, and `&&` would
+	// leave the server down until someone noticed.
+	fmt.Println("The running server was not touched. To finish, as root:")
 	fmt.Println()
-	fmt.Println("    sudo systemctl stop BombersServer   (or `bombers stop`)")
-	fmt.Println("    bombers update apply")
-	fmt.Println("    sudo systemctl start BombersServer  (or `bombers start`)")
+	fmt.Println("    systemctl stop BombersServer; su - bombers -c 'bombers update apply'; systemctl start BombersServer")
+	fmt.Println()
+	fmt.Println("Next time, the whole update is one line, as root:")
+	fmt.Println()
+	fmt.Println("    su - bombers -c 'bombers update' && { systemctl stop BombersServer; su - bombers -c 'bombers update apply'; systemctl start BombersServer; }")
 	fmt.Println()
 }
 

@@ -91,6 +91,9 @@ type Deps struct {
 	// InstallCounts returns distinct-person install counts keyed "kind/id" with
 	// singular kinds. Optional.
 	InstallCounts func(ctx context.Context) (map[string]int, error)
+	// BugReports returns how many bug reports are stored and the bytes of their
+	// text. Optional: absent (or failing) it reads as zeros in the usage view.
+	BugReports func(ctx context.Context) (items int, bytes int64, err error)
 
 	// Now is the clock; nil means time.Now. Tests inject one.
 	Now func() time.Time
@@ -490,6 +493,18 @@ func (h *Handler) Usage(w http.ResponseWriter, r *http.Request) {
 		logx.Warn("adminapi: profile media usage: %v", err)
 	}
 	kinds = append(kinds, kindUsage{Kind: "profiles", Items: people, Bytes: mediaBytes})
+
+	// Bug reports: how many are waiting to be read, and what their text weighs.
+	// Always listed, after profiles; zeros when the count is unavailable.
+	reports := kindUsage{Kind: "bug_reports"}
+	if h.d.BugReports != nil {
+		if n, b, err := h.d.BugReports(ctx); err != nil {
+			logx.Warn("adminapi: bug report usage: %v", err)
+		} else {
+			reports.Items, reports.Bytes = n, b
+		}
+	}
+	kinds = append(kinds, reports)
 
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"disk":     disk,

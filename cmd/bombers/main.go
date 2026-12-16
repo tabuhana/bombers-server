@@ -32,6 +32,7 @@ import (
 	"github.com/tabuhana/bombers-server/internal/apitokens"
 	"github.com/tabuhana/bombers-server/internal/apps"
 	"github.com/tabuhana/bombers-server/internal/auth"
+	"github.com/tabuhana/bombers-server/internal/bugreports"
 	"github.com/tabuhana/bombers-server/internal/config"
 	"github.com/tabuhana/bombers-server/internal/console"
 	"github.com/tabuhana/bombers-server/internal/deadline"
@@ -516,6 +517,7 @@ func buildAndServe() (*app, error) {
 	dl := deadline.New(deadline.Default)
 	r.Use(dl.Middleware)
 	installsHandler := installs.NewHandler(pool)
+	bugReportsHandler := bugreports.NewHandler(pool)
 	startedAt := time.Now()
 	allowedOrigins := corsOrigins(cfg.CorsAllowedOrigin)
 	logx.Info("allowing browser origins: %s", strings.Join(allowedOrigins, ", "))
@@ -654,14 +656,19 @@ func buildAndServe() (*app, error) {
 			r.Put("/me/installs/{device}/{kind}/{id}", installsHandler.PutItem)
 			r.Delete("/me/installs/{device}/{kind}/{id}", installsHandler.DeleteItem)
 		})
+		// Sending a bug report from Settings. Any signed-in person, SESSION only: a
+		// token is a script or an agent and has no business filing reports as a
+		// person (and no scope exists for it, like token management).
+		r.Group(func(r chi.Router) {
+			r.Use(apitokens.SessionOnly)
+			r.Post("/bug-reports", bugReportsHandler.Create)
+		})
 		// THE OPERATOR'S DATA VIEW: status, usage, users and the items in every
 		// store. Session only (a token must never reach the operator's view), then
 		// admin. Everything it needs from other domains is handed in as funcs.
-		r.Group(func(r chi.Router) {
-			r.Use(apitokens.SessionOnly)
-			r.Use(admin.RequireAdmin(pool))
-			adminapi.New(buildAdminDeps(pool, storage, cfg, notifyHub, roomsHandler, requestMetrics, startedAt)).Mount(r)
-		})
+		mountAdmin(r, pool,
+			adminapi.New(buildAdminDeps(pool, storage, cfg, notifyHub, roomsHandler, requestMetrics, startedAt)),
+			bugReportsHandler)
 		r.Put("/me/profile", profilesHandler.UpdateMine)
 		// Your status AND your heartbeat, in one write: two calls that must
 		// agree are two calls that can disagree.

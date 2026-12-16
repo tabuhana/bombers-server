@@ -10,6 +10,7 @@ import (
 	"github.com/tabuhana/bombers-server/internal/activities"
 	"github.com/tabuhana/bombers-server/internal/adminapi"
 	"github.com/tabuhana/bombers-server/internal/apps"
+	"github.com/tabuhana/bombers-server/internal/bugreports"
 	"github.com/tabuhana/bombers-server/internal/config"
 	"github.com/tabuhana/bombers-server/internal/engines"
 	"github.com/tabuhana/bombers-server/internal/installs"
@@ -108,6 +109,10 @@ func buildAdminDeps(
 
 		InstallCounts: func(ctx context.Context) (map[string]int, error) {
 			return installs.Counts(ctx, pool)
+		},
+
+		BugReports: func(ctx context.Context) (int, int64, error) {
+			return bugreports.Count(ctx, pool)
 		},
 	}
 }

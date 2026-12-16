@@ -135,6 +135,10 @@ func TestDBAdminDataView(t *testing.T) {
 	adminExec(t, pool, `INSERT INTO messages (id, sender_id, recipient_id, body, kind, payload)
 		VALUES ('m2', 'alice', 'bob', $1, 'image', '{"width":1,"height":1,"mime":"image/png","size":1000}')`, secretDM+"-CAPTION")
 
+	// Two bug reports: "héllo" is 6 bytes and "12345" is 5, so the usage view's
+	// bytes are octets (11) and its items are 2.
+	adminExec(t, pool, `INSERT INTO bug_reports (id, user_id, app_version, body) VALUES ('br1', 'alice', '0.4.0', 'héllo'), ('br2', 'bob', '0.4.0', '12345')`)
+
 	// Alice has the app on two machines, bob on one: two PEOPLE.
 	notes := "1.0.0"
 	for _, in := range []struct{ user, dev string }{{"alice", "laptop"}, {"alice", "desktop"}, {"bob", "pc"}} {
@@ -190,7 +194,7 @@ func TestDBAdminDataView(t *testing.T) {
 		order = append(order, k["kind"].(string))
 		byKind[k["kind"].(string)] = k
 	}
-	if strings.Join(order, ",") != "apps,games,engines,themes,sounds,nodes,profiles" {
+	if strings.Join(order, ",") != "apps,games,engines,themes,sounds,nodes,profiles,bug_reports" {
 		t.Fatalf("kind order: %v", order)
 	}
 	apps1 := it["apps/notes"]
@@ -200,6 +204,13 @@ func TestDBAdminDataView(t *testing.T) {
 	}
 	if byKind["profiles"]["items"] != float64(1) || byKind["profiles"]["bytes"] != float64(500) {
 		t.Fatalf("profiles usage: %v", byKind["profiles"])
+	}
+	// Bug reports come last, after profiles, through the real wiring to Count; the
+	// source/ready/asset split is zero because a report is only text.
+	br := byKind["bug_reports"]
+	if br["items"] != float64(2) || br["bytes"] != float64(11) ||
+		br["source_bytes"] != float64(0) || br["ready_bytes"] != float64(0) || br["asset_bytes"] != float64(0) {
+		t.Fatalf("bug_reports usage: %v", br)
 	}
 
 	// users: storage sums of picture SIZES.

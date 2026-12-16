@@ -156,6 +156,13 @@ bombers update apply    # needs the server stopped; takes seconds
 sudo systemctl start BombersServer     # (or `bombers start`)
 ```
 
+On the VPS the whole update is one line, as root. It only stops the server once
+the tests have passed, and starts it again whatever `apply` does:
+
+```bash
+su - bombers -c 'bombers update' && { systemctl stop BombersServer; su - bombers -c 'bombers update apply'; systemctl start BombersServer; }
+```
+
 **`bombers update`** pulls the checkout it recorded at install time and builds the
 new binary beside the installed one (`<binary>.new`) without installing it. Then
 it runs the **database tests** against throwaway databases on your Postgres
