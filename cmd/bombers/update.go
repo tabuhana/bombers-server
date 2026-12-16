@@ -104,16 +104,11 @@ func runUpdate(args []string) {
 	var tests dbTestReport
 	skipped := ""
 	if run {
-		fmt.Println()
-		fmt.Println("Running the database tests, because:")
-		for _, r := range reasons {
-			fmt.Println("  - " + r)
-		}
 		var terr error
 		if derr != nil {
 			terr = fmt.Errorf("the database tests could not run: %w", derr)
 		} else {
-			tests, terr = runDatabaseTests(rec.Source, dbPkgs)
+			tests, terr = runDatabaseTests(rec.Source, dbPkgs, reasons)
 		}
 		if terr != nil {
 			_ = os.Remove(staged)
@@ -133,11 +128,6 @@ func runUpdate(args []string) {
 	}
 	fmt.Println()
 	if run {
-		fmt.Println("Database tests, by package:")
-		for _, name := range sortedPkgNames(tests.Packages) {
-			fmt.Printf("  %-28s %d passed\n", name, tests.Packages[name])
-		}
-		fmt.Println()
 		fmt.Printf("Update ready: built, and %d database tests passed.\n", tests.Total)
 	} else {
 		fmt.Println("No database change and no change to code with database tests since the installed version: database tests skipped. Run `bombers update --test` to run them anyway.")
@@ -434,6 +424,15 @@ type pkgResult struct {
 	Passed  []string
 	Skipped []string
 	Failed  []string
+	// Lines is each top-level test's OWN failure lines (see trackLine), at most
+	// maxEntryLines of them, by test name.
+	Lines map[string][]string
+	// Block is the last blockKeep lines of the package's output, and End the
+	// word that ended it (`ok`, `FAIL` or `?`; empty when no such line came), with
+	// Bracket the `[build failed]`-style text of a FAIL line.
+	Block   []string
+	End     string
+	Bracket string
 }
 
 // countingWriter passes `go test -v` output through and collects the top-level
@@ -448,6 +447,23 @@ type countingWriter struct {
 	partial []byte
 	pending pkgResult
 	byPkg   map[string]*pkgResult
+	// cur is the top-level test whose output is being read (from the `=== RUN`,
+	// `CONT`, `PAUSE` and `NAME` lines), "" between tests; lastMsg is whether the
+	// previous line was a kept failure line, so an indented line after it is its
+	// continuation.
+	cur     string
+	lastMsg bool
+	block   []string
+}
+
+// flush files a last line that came without a newline.
+func (c *countingWriter) flush() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.partial) > 0 {
+		c.line(strings.TrimRight(string(c.partial), "\r"))
+		c.partial = nil
+	}
 }
 
 func (c *countingWriter) Write(p []byte) (int, error) {
@@ -475,19 +491,98 @@ func (c *countingWriter) line(line string) {
 	switch {
 	case strings.HasPrefix(line, "--- PASS: TestDB"):
 		c.pending.Passed = append(c.pending.Passed, resultName(line))
+		c.endTest(line)
 	case strings.HasPrefix(line, "--- SKIP: TestDB"):
 		c.pending.Skipped = append(c.pending.Skipped, resultName(line))
+		c.endTest(line)
 	case strings.HasPrefix(line, "--- FAIL: TestDB"):
 		c.pending.Failed = append(c.pending.Failed, resultName(line))
+		c.endTest(line)
 	default:
 		// `ok  \t<pkg>\t1.2s`, `FAIL\t<pkg>\t1.2s` (a bare `FAIL` has one field and
 		// is not the end) and `?   \t<pkg>\t[no test files]`.
 		f := strings.Fields(line)
 		if len(f) >= 2 && (f[0] == "ok" || f[0] == "FAIL" || f[0] == "?") {
 			done := c.pending
+			done.End = f[0]
+			if f[0] == "FAIL" {
+				done.Bracket = bracketText(line)
+			}
+			done.Block = c.block
 			c.byPkg[f[1]] = &done
 			c.pending = pkgResult{}
+			c.block, c.cur, c.lastMsg = nil, "", false
+			return
 		}
+		c.trackLine(line)
+		c.pushBlock(line)
+	}
+}
+
+// endTest closes a top-level result line: no test is current until the next
+// `=== RUN`.
+func (c *countingWriter) endTest(line string) {
+	c.cur, c.lastMsg = "", false
+	c.pushBlock(line)
+}
+
+// pushBlock keeps the last blockKeep lines of the package's output, minus the
+// bare PASS/FAIL lines, which say nothing.
+func (c *countingWriter) pushBlock(line string) {
+	if line == "PASS" || line == "FAIL" {
+		return
+	}
+	c.block = append(c.block, cutLine(line))
+	if len(c.block) > blockKeep {
+		c.block = append([]string(nil), c.block[len(c.block)-blockKeep:]...)
+	}
+}
+
+// trackLine follows which top-level test is running and keeps that test's own
+// failure lines: the indented `file.go:N: text` messages `go test -v` prints,
+// their indented continuation lines, and `panic:` lines.
+func (c *countingWriter) trackLine(line string) {
+	if strings.HasPrefix(line, "=== ") {
+		f := strings.Fields(line)
+		if len(f) >= 3 && (f[1] == "RUN" || f[1] == "CONT" || f[1] == "PAUSE" || f[1] == "NAME") {
+			name := f[2]
+			if i := strings.IndexByte(name, '/'); i >= 0 {
+				name = name[:i]
+			}
+			c.cur = name
+		}
+		c.lastMsg = false
+		return
+	}
+	trimmed := strings.TrimSpace(line)
+	indented := line != "" && (line[0] == ' ' || line[0] == '\t')
+	switch {
+	case strings.HasPrefix(trimmed, "--- "):
+		c.lastMsg = false
+	case strings.HasPrefix(trimmed, "panic:"):
+		c.addLine(trimmed)
+		c.lastMsg = true
+	case indented && isFileLine(trimmed):
+		c.addLine(trimmed)
+		c.lastMsg = true
+	case indented && c.lastMsg && trimmed != "":
+		c.addLine("  " + trimmed)
+	default:
+		c.lastMsg = false
+	}
+}
+
+// addLine files a failure line under the current test (only TestDB tests are
+// kept), up to maxEntryLines of them.
+func (c *countingWriter) addLine(s string) {
+	if !strings.HasPrefix(c.cur, "TestDB") {
+		return
+	}
+	if c.pending.Lines == nil {
+		c.pending.Lines = map[string][]string{}
+	}
+	if len(c.pending.Lines[c.cur]) < maxEntryLines {
+		c.pending.Lines[c.cur] = append(c.pending.Lines[c.cur], cutLine(s))
 	}
 }
 
@@ -556,15 +651,6 @@ func toSet(names []string) map[string]bool {
 	return m
 }
 
-func sortedPkgNames(m map[string]int) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
 // dbTestReport is what a passing run proved: how many tests passed in each
 // package (short import path) and in all.
 type dbTestReport struct {
@@ -586,16 +672,66 @@ type dbTestReport struct {
 // nothing is started or stopped: its `bombers` user is the cluster's bootstrap
 // superuser, so it can create and drop the throwaway test databases, and they
 // never touch the live one.
-func runDatabaseTests(source string, dbPkgs []dbPkg) (dbTestReport, error) {
+//
+// The terminal is kept quiet: one start line, then one summary line and an entry
+// for each test that did not pass (summarizeDB). The whole `go test -v` output,
+// the sweep lines and the same summary go to a log file in the data directory,
+// whose path is the last line printed (openDBTestLog). Only the output changes:
+// the gate is checkExpected and is untouched.
+func runDatabaseTests(source string, dbPkgs []dbPkg, reasons []string) (dbTestReport, error) {
 	var none dbTestReport
 	pkgs := importPaths(dbPkgs)
-	if len(pkgs) == 0 {
-		return none, fmt.Errorf("no package in %s has a *_db_test.go file, so nothing would be proved", source)
+
+	logFile, logPath, lerr := openDBTestLog(time.Now())
+	if logFile != nil {
+		defer logFile.Close()
+	}
+	// note is a progress line that belongs in the log, and in the old place (the
+	// logger) only when there is no log to put it in.
+	note := func(format string, args ...any) {
+		if logFile != nil {
+			fmt.Fprintf(logFile, format+"\n", args...)
+			return
+		}
+		logx.Info(format, args...)
+	}
+	// emit is a line that is shown AND kept in the log.
+	emit := func(s string) {
+		fmt.Println(s)
+		if logFile != nil {
+			fmt.Fprintln(logFile, s)
+		}
+	}
+	logLine := func() {
+		if logPath != "" {
+			fmt.Println("full log: " + logPath)
+		}
+	}
+	fail := func(err error) (dbTestReport, error) {
+		logLine()
+		return none, err
 	}
 
-	db, err := openDatabase(true)
+	fmt.Println()
+	if len(reasons) > 0 {
+		fmt.Printf("running the database tests (because: %s)…\n", strings.Join(reasons, "; "))
+	} else {
+		fmt.Println("running the database tests…")
+	}
+	if lerr != nil {
+		fmt.Printf("could not save a log file (%v): the test output will stream here instead.\n", lerr)
+	}
+	for _, r := range reasons {
+		note("update: reason: %s", r)
+	}
+
+	if len(pkgs) == 0 {
+		return fail(fmt.Errorf("no package in %s has a *_db_test.go file, so nothing would be proved", source))
+	}
+
+	db, err := openDatabaseSaying(true, note)
 	if err != nil {
-		return none, fmt.Errorf("the database tests could not run: %w", err)
+		return fail(fmt.Errorf("the database tests could not run: %w", err))
 	}
 	defer db.close()
 
@@ -604,14 +740,17 @@ func runDatabaseTests(source string, dbPkgs []dbPkg) (dbTestReport, error) {
 	n, err := scratchdb.Sweep(sweepCtx, db.connString)
 	cancel()
 	if err != nil {
-		return none, fmt.Errorf("the database tests could not run: %w", err)
+		return fail(fmt.Errorf("the database tests could not run: %w", err))
 	}
 	if n > 0 {
-		logx.Info("update: removed %d leftover test database(s)", n)
+		note("update: removed %d leftover test database(s)", n)
 	}
 
 	env := append(os.Environ(), scratchdb.EnvURL+"="+db.connString)
-	logx.Info("update: %d package(s) hold database tests", len(pkgs))
+	note("update: %d package(s) hold database tests:", len(pkgs))
+	for _, p := range pkgs {
+		note("  %s", shortPkg(p))
+	}
 	expected, listErr := listDBTests(source, pkgs, env)
 
 	var counter *countingWriter
@@ -622,33 +761,50 @@ func runDatabaseTests(source string, dbPkgs []dbPkg) (dbTestReport, error) {
 		args := append([]string{"test", "-count=1", "-v", "-p", "1", "-run", "^TestDB"}, pkgs...)
 		cmd := exec.Command("go", args...)
 		cmd.Dir = source
-		counter = &countingWriter{out: os.Stdout}
-		cmd.Stdout, cmd.Stderr = counter, os.Stderr
+		if logFile != nil {
+			// Both streams go to the one collector (and so to the log file), which
+			// also lets a package that failed to build be told apart from one that ran.
+			counter = &countingWriter{out: logFile}
+			cmd.Stdout, cmd.Stderr = counter, counter
+		} else {
+			counter = &countingWriter{out: os.Stdout}
+			cmd.Stdout, cmd.Stderr = counter, os.Stderr
+		}
 		cmd.Env = env
-		logx.Info("update: running the database tests")
+		note("update: running the database tests")
 		runErr = cmd.Run()
+		counter.flush()
 	}
 
 	// Always, also after a failure: a crashed run leaves its databases behind.
 	sweepCtx, cancel = context.WithTimeout(ctx, time.Minute)
 	if _, serr := scratchdb.Sweep(sweepCtx, db.connString); serr != nil {
-		logx.Warn("update: sweeping the test databases afterwards: %v", serr)
+		note("update: sweeping the test databases afterwards: %v", serr)
 	}
 	cancel()
 
 	if listErr != nil {
-		return none, fmt.Errorf("the database tests could not run: %w", listErr)
+		return fail(fmt.Errorf("the database tests could not run: %w", listErr))
 	}
-	checkErr := checkExpected(pkgs, expected, counter.results())
+	got := counter.results()
+	checkErr := checkExpected(pkgs, expected, got)
+	sum := summarizeDB(pkgs, expected, got)
+	fmt.Println()
+	emit(sum.Line)
+	for _, e := range sum.Entries {
+		emit(e)
+	}
 	if runErr != nil {
-		msg := fmt.Sprintf("the database tests failed (%v).", runErr)
-		if checkErr != nil {
-			msg += " Did not pass: " + checkErr.Error() + "."
-		}
-		return none, errors.New(msg)
+		note("update: go test: %v", runErr)
 	}
+	logLine()
 	if checkErr != nil {
-		return none, fmt.Errorf("the database tests failed: not every expected test passed. %s.", checkErr.Error())
+		return none, errors.New("database tests failed")
+	}
+	if runErr != nil {
+		// Every expected test passed but go test still exited non-zero (a TestMain
+		// failure, say): nothing above explains it, so say what it was.
+		return none, fmt.Errorf("database tests failed (go test: %v)", runErr)
 	}
 
 	rep := dbTestReport{Packages: map[string]int{}}
@@ -684,6 +840,13 @@ func (d *database) close() {
 // stopped. The migration never asks for it (it needs the server down); the tests
 // do, so they can run while the old server is up.
 func openDatabase(reuseRunning bool) (*database, error) {
+	return openDatabaseSaying(reuseRunning, logx.Info)
+}
+
+// openDatabaseSaying is openDatabase with the place its progress lines go chosen
+// by the caller: the database tests send them to their log file so the terminal
+// stays quiet.
+func openDatabaseSaying(reuseRunning bool, say func(format string, args ...any)) (*database, error) {
 	cfg, err := config.Load()
 	if err != nil {
 		return nil, fmt.Errorf("config: %w", err)
@@ -692,20 +855,20 @@ func openDatabase(reuseRunning bool) (*database, error) {
 		return &database{connString: cfg.DatabaseURL}, nil
 	}
 	if reuseRunning && embeddedpg.InUse() {
-		logx.Info("update: using the running server's database for the tests (nothing is started or stopped)")
+		say("update: using the running server's database for the tests (nothing is started or stopped)")
 		return &database{connString: embeddedpg.ConnString()}, nil
 	}
 	dataDir, derr := setup.DataDir()
 	if derr != nil {
 		return nil, fmt.Errorf("embedded Postgres needs a data directory: %w", derr)
 	}
-	logx.Info("update: starting the database")
+	say("update: starting the database")
 	epg, conn, serr := embeddedpg.Start(dataDir)
 	if serr != nil {
 		return nil, fmt.Errorf("starting Postgres: %w", serr)
 	}
 	return &database{connString: conn, stop: func() {
-		logx.Info("update: stopping the database")
+		say("update: stopping the database")
 		if err := epg.Stop(); err != nil {
 			logx.Error("update: stopping Postgres: %v", err)
 		}

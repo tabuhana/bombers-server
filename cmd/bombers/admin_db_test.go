@@ -193,7 +193,9 @@ func TestDBAdminDataView(t *testing.T) {
 		order = append(order, k["kind"].(string))
 		byKind[k["kind"].(string)] = k
 	}
-	if strings.Join(order, ",") != "apps,games,engines,themes,sounds,nodes,profiles,bug_reports" {
+	// The six store kinds, then the stored files with no store of their own
+	// (profile media, app installers, DM pictures), then the two report tables.
+	if strings.Join(order, ",") != "apps,games,engines,themes,sounds,nodes,profiles,releases,dm_pictures,bug_reports,startup_reports" {
 		t.Fatalf("kind order: %v", order)
 	}
 	apps1 := it["apps/notes"]
@@ -201,13 +203,29 @@ func TestDBAdminDataView(t *testing.T) {
 	if byKind["apps"]["items"] != float64(1) || byKind["apps"]["bytes"] != wantApps || wantApps <= 0 {
 		t.Fatalf("apps usage %v, want %v bytes", byKind["apps"], wantApps)
 	}
+	// Source and ready copy are database columns; assets are files.
+	if byKind["apps"]["database_bytes"] != apps1["source_bytes"].(float64)+apps1["ready_bytes"].(float64) ||
+		byKind["apps"]["file_bytes"] != apps1["asset_bytes"] {
+		t.Fatalf("apps split: %v", byKind["apps"])
+	}
+	// alice's one live picture (m2, 1000 bytes), counted through the real wiring.
+	if dm := byKind["dm_pictures"]; dm["items"] != float64(1) || dm["bytes"] != float64(1000) || dm["file_bytes"] != float64(1000) {
+		t.Fatalf("dm_pictures usage: %v", dm)
+	}
+	if rel := byKind["releases"]; rel["items"] != float64(0) || rel["bytes"] != float64(0) {
+		t.Fatalf("releases usage: %v", rel)
+	}
+	if sr := byKind["startup_reports"]; sr["items"] != float64(0) || sr["bytes"] != float64(0) {
+		t.Fatalf("startup_reports usage: %v", sr)
+	}
 	if byKind["profiles"]["items"] != float64(1) || byKind["profiles"]["bytes"] != float64(500) {
 		t.Fatalf("profiles usage: %v", byKind["profiles"])
 	}
-	// Bug reports come last, after profiles, through the real wiring to Count; the
+	// Bug reports come after the stored files, through the real wiring to Count; the
 	// source/ready/asset split is zero because a report is only text.
 	br := byKind["bug_reports"]
 	if br["items"] != float64(2) || br["bytes"] != float64(11) ||
+		br["database_bytes"] != float64(11) || br["file_bytes"] != float64(0) ||
 		br["source_bytes"] != float64(0) || br["ready_bytes"] != float64(0) || br["asset_bytes"] != float64(0) {
 		t.Fatalf("bug_reports usage: %v", br)
 	}
