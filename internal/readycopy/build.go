@@ -72,10 +72,12 @@ type engineBinding struct{ id, typ string }
 // refuse is a build error: a source that will not build, with plain messages.
 func refuse(msgs ...string) error { return &BuildError{Messages: msgs} }
 
-// Build makes the ready copy of a stored bundle ({manifest, files} JSON). A source that
-// will not build is a *BuildError; only a failure of engineType's err, or an esbuild
-// failure that is not a source error, comes back as a plain error.
-func Build(kind Kind, bundle []byte, contract int, engineType EngineTypeFunc) (Copy, error) {
+// buildWiring1 makes the ready copy of a stored bundle ({manifest, files} JSON) under
+// wiring 1's rules. A source that will not build is a *BuildError; only a failure of
+// engineType's err, or an esbuild failure that is not a source error, comes back as a
+// plain error. Callers go through Build / BuildFor (readycopy.go), which pick the
+// builder by wiring.
+func buildWiring1(kind Kind, bundle []byte, contract int, engineType EngineTypeFunc) (Copy, error) {
 	var b struct {
 		Manifest json.RawMessage   `json:"manifest"`
 		Files    map[string]string `json:"files"`
@@ -135,7 +137,7 @@ func Build(kind Kind, bundle []byte, contract int, engineType EngineTypeFunc) (C
 	}
 	// Part names are [a-z0-9-], so byte order is JavaScript's default sort.
 	sort.Strings(parts)
-	return Copy{Code: code, Contract: contract, Wiring: Wiring, Esbuild: EsbuildVersion, Parts: parts}, nil
+	return Copy{Code: code, Contract: contract, Wiring: 1, Esbuild: EsbuildVersion, Parts: parts}, nil
 }
 
 // ── the entry ────────────────────────────────────────────────────────────────

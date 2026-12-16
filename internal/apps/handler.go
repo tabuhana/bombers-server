@@ -51,6 +51,8 @@ const (
 	errNoMediaStore     = "no_media_store"
 	errInvalidContract  = "invalid_contract"
 	errWontBuild        = "wont_build"
+	errInvalidWiring    = "invalid_wiring"
+	errNoReadyCopy      = "no_ready_copy"
 )
 
 type Handler struct {
@@ -61,10 +63,33 @@ type Handler struct {
 	// Who may download an app's SOURCE. Injected so this domain never reaches
 	// into the admin domain. nil means nobody (the safe default).
 	sourceAccess func(ctx context.Context, userID string) (bool, error)
+	// Which wirings a publish builds a copy for. Injected (main wires it to
+	// users.SupportedWirings) so this domain never reaches into users. nil, or an
+	// error, means just the newest wiring.
+	supportedWirings func(ctx context.Context) ([]int, error)
 }
 
 func NewHandler(pool *pgxpool.Pool, storage media.Store) *Handler {
 	return &Handler{pool: pool, storage: storage}
+}
+
+// SetSupportedWirings installs the question "which wirings do clients in use
+// speak?", asked at every publish.
+func (h *Handler) SetSupportedWirings(f func(ctx context.Context) ([]int, error)) {
+	h.supportedWirings = f
+}
+
+// wirings answers the question, falling back to the newest wiring alone.
+func (h *Handler) wirings(ctx context.Context) []int {
+	if h.supportedWirings == nil {
+		return []int{readycopy.Wiring}
+	}
+	w, err := h.supportedWirings(ctx)
+	if err != nil {
+		logx.Warn("apps: supported wirings: %v", err)
+		return []int{readycopy.Wiring}
+	}
+	return w
 }
 
 // SetSourceAccess installs the decision "may this user download the source?".
@@ -162,7 +187,14 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 // from the first line it served.)
 func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 	id := appID(r)
-	bundle, ready, err := BundleAndReady(r.Context(), h.pool, id)
+	// `?wiring=` picks which copy rides along. ABSENT IS 1: that is what a 0.4.0
+	// client speaks, and it sends nothing.
+	wiring, ok := readycopy.WiringFromQuery(r.URL.Query(), false)
+	if !ok {
+		httpx.WriteError(w, http.StatusBadRequest, errInvalidWiring)
+		return
+	}
+	bundle, ready, err := BundleAndReady(r.Context(), h.pool, id, wiring)
 	if errors.Is(err, pgx.ErrNoRows) {
 		httpx.WriteError(w, http.StatusNotFound, errAppNotFound)
 		return
@@ -200,6 +232,39 @@ func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 		extras = append(extras, extraKey{"ready", ready})
 	}
 	_, _ = w.Write(spliceKeys(bundle, extras))
+}
+
+// Ready → GET /apps/{id}/ready?wiring=N : the ready copy of one wiring, without
+// the bundle or its assets. This is the client's "fetch a fresh copy after a
+// Bombers update" step. The wiring is REQUIRED here.
+//
+//	200 {"version": "<the app's version>", "ready": {code, contract, wiring, esbuild, parts}}
+//	404 app_not_found (no such app) / 404 no_ready_copy (none for that wiring)
+func (h *Handler) Ready(w http.ResponseWriter, r *http.Request) {
+	id := appID(r)
+	wiring, ok := readycopy.WiringFromQuery(r.URL.Query(), true)
+	if !ok {
+		httpx.WriteError(w, http.StatusBadRequest, errInvalidWiring)
+		return
+	}
+	version, ready, err := ReadyCopy(r.Context(), h.pool, id, wiring)
+	if errors.Is(err, pgx.ErrNoRows) {
+		httpx.WriteError(w, http.StatusNotFound, errAppNotFound)
+		return
+	}
+	if err != nil {
+		logx.Error("apps: ready %s: %v", id, err)
+		httpx.WriteError(w, http.StatusInternalServerError, "failed to read ready copy")
+		return
+	}
+	if len(ready) == 0 {
+		httpx.WriteError(w, http.StatusNotFound, errNoReadyCopy)
+		return
+	}
+	v, _ := json.Marshal(version)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"version":` + string(v) + `,"ready":` + string(ready) + `}`))
 }
 
 // extraKey is one key to add to a bundle object; Value is already JSON.
@@ -450,7 +515,12 @@ func (h *Handler) Publish(w http.ResponseWriter, r *http.Request) {
 	}
 	// BUILD BEFORE STORING: a source that will not build is refused and nothing
 	// is written, so the store never holds an app no client could run.
-	ready, err := readycopy.Build(readycopy.App, stripped, contract, nil)
+	// One copy per wiring a client in use speaks; the newest failing refuses the
+	// publish, an older one failing is logged and skipped (readycopy.BuildSet).
+	copies, err := readycopy.BuildAll(h.wirings(r.Context()), readycopy.App, stripped, contract, nil,
+		func(w int, werr error) {
+			logx.Warn("apps: build %s for wiring %d skipped: %v", info.ID, w, werr)
+		})
 	if err != nil {
 		var be *readycopy.BuildError
 		if errors.As(err, &be) {
@@ -464,7 +534,7 @@ func (h *Handler) Publish(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, "could not build app")
 		return
 	}
-	if err := PublishBuilt(r.Context(), h.pool, info, stripped, contract, ready); err != nil {
+	if err := PublishBuilt(r.Context(), h.pool, info, stripped, contract, copies); err != nil {
 		logx.Error("apps: publish %s: %v", info.ID, err)
 		httpx.WriteError(w, http.StatusInternalServerError, "could not publish app")
 		return

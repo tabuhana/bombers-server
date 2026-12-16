@@ -16,6 +16,7 @@ import (
 	"github.com/tabuhana/bombers-server/internal/apps"
 	"github.com/tabuhana/bombers-server/internal/engines"
 	"github.com/tabuhana/bombers-server/internal/readycopy"
+	"github.com/tabuhana/bombers-server/internal/users"
 )
 
 // engineTypes answers the type of an engine this server holds, over the console's
@@ -31,13 +32,17 @@ func runRebuild(_ context.Context, c *Console, _ []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
-	built, failed, err := apps.RebuildStale(ctx, c.pool, true)
+	wirings, err := users.SupportedWirings(ctx, c.pool)
+	if err != nil {
+		return fmt.Errorf("which wirings are in use: %w", err)
+	}
+	built, failed, err := apps.RebuildStale(ctx, c.pool, true, wirings)
 	if err != nil {
 		return fmt.Errorf("apps: %w", err)
 	}
 	fmt.Fprintf(c.out, "  apps: built %d, failed %d\n", built, failed)
 
-	built, failed, err = activities.RebuildStale(ctx, c.pool, true, c.engineTypes)
+	built, failed, err = activities.RebuildStale(ctx, c.pool, true, wirings, c.engineTypes)
 	if err != nil {
 		return fmt.Errorf("games: %w", err)
 	}
@@ -183,8 +188,17 @@ func runPublishGame(ctx context.Context, c *Console, args []string) error {
 
 	// BUILD BEFORE STORING, as the HTTP publish does: a game that won't build is
 	// refused and nothing is stored.
-	built, err := readycopy.Build(readycopy.Game, bundle, contract, func(id string) (string, bool, error) {
+	// One copy per wiring a client in use speaks, by the HTTP publish's rule: the
+	// newest failing refuses, an older one failing is skipped with a warning.
+	wirings, werr := users.SupportedWirings(ctx, c.pool)
+	if werr != nil {
+		fmt.Fprintf(c.out, "  (warning: could not read which wirings are in use, building the newest only: %v)\n", werr)
+		wirings = nil
+	}
+	copies, err := readycopy.BuildAll(wirings, readycopy.Game, bundle, contract, func(id string) (string, bool, error) {
 		return c.engineTypes(ctx, id)
+	}, func(w int, e error) {
+		fmt.Fprintf(c.out, "  (warning: no copy for wiring %d: %v)\n", w, e)
 	})
 	if err != nil {
 		var be *readycopy.BuildError
@@ -197,14 +211,10 @@ func runPublishGame(ctx context.Context, c *Console, args []string) error {
 		}
 		return fmt.Errorf("build %s: %w", manifest.ID, err)
 	}
-	ready, err := activities.MarshalCopy(built)
-	if err != nil {
-		return err
-	}
 
 	if err := activities.Upsert(ctx, c.pool, activities.Record{
 		ID: manifest.ID, Name: manifest.Name, Version: manifest.Version, Bundle: bundle,
-		Contract: contract, Ready: ready,
+		Contract: contract, Copies: copies,
 	}); err != nil {
 		return err
 	}

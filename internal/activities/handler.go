@@ -42,6 +42,8 @@ const (
 	errNoMediaStore     = "no_media_store"
 	errInvalidContract  = "invalid_contract"
 	errWontBuild        = "wont_build"
+	errInvalidWiring    = "invalid_wiring"
+	errNoReadyCopy      = "no_ready_copy"
 )
 
 // AssetLimit caps one uploaded file. Matches what the desktop client refuses to
@@ -59,6 +61,29 @@ type Handler struct {
 	// Who may download a game's SOURCE. Injected so this domain never reaches
 	// into the admin domain. nil means nobody (the safe default).
 	sourceAccess func(ctx context.Context, userID string) (bool, error)
+	// Which wirings a publish builds a copy for. Injected (main wires it to
+	// users.SupportedWirings) so this domain never reaches into users. nil, or an
+	// error, means just the newest wiring.
+	supportedWirings func(ctx context.Context) ([]int, error)
+}
+
+// SetSupportedWirings installs the question "which wirings do clients in use
+// speak?", asked at every publish.
+func (h *Handler) SetSupportedWirings(f func(ctx context.Context) ([]int, error)) {
+	h.supportedWirings = f
+}
+
+// wirings answers the question, falling back to the newest wiring alone.
+func (h *Handler) wirings(ctx context.Context) []int {
+	if h.supportedWirings == nil {
+		return []int{readycopy.Wiring}
+	}
+	w, err := h.supportedWirings(ctx)
+	if err != nil {
+		logx.Warn("activities: supported wirings: %v", err)
+		return []int{readycopy.Wiring}
+	}
+	return w
 }
 
 // SetSourceAccess installs the decision "may this user download the source?".
@@ -261,6 +286,13 @@ func decodeEngineFloor(raw json.RawMessage) *engineFloor {
 // asset manifest so an installer knows what else to fetch in one round trip.
 func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	// `?wiring=` picks which copy rides along. ABSENT IS 1: that is what a 0.4.0
+	// client speaks, and it sends nothing.
+	wiring, ok := readycopy.WiringFromQuery(r.URL.Query(), false)
+	if !ok {
+		httpx.WriteError(w, http.StatusBadRequest, errInvalidWiring)
+		return
+	}
 	rec, err := Get(r.Context(), h.pool, id)
 	if errors.Is(err, ErrNotFound) {
 		httpx.WriteError(w, http.StatusNotFound, errActivityNotFound)
@@ -268,6 +300,12 @@ func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		logx.Error("activities: get: %v", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "could not fetch activity")
+		return
+	}
+	_, ready, err := ReadyCopy(r.Context(), h.pool, id, wiring)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		logx.Error("activities: ready copy %s: %v", id, err)
 		httpx.WriteError(w, http.StatusInternalServerError, "could not fetch activity")
 		return
 	}
@@ -296,16 +334,49 @@ func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(`{"bundle":`))
 	_, _ = w.Write(bundle)
 	_, _ = w.Write([]byte(`,`))
-	if len(rec.Ready) == 0 {
+	if len(ready) == 0 {
 		_, _ = w.Write(payload[1:]) // drop the opening brace, keep "assets":[…]}
 		return
 	}
-	// The compiled copy rides at the top level beside the bundle, and is absent
-	// (not null) when the game has none yet.
+	// The compiled copy of the asked-for wiring rides at the top level beside the
+	// bundle, and is absent (not null) when the game has none of that wiring.
 	_, _ = w.Write(payload[1 : len(payload)-1])
 	_, _ = w.Write([]byte(`,"ready":`))
-	_, _ = w.Write(rec.Ready)
+	_, _ = w.Write(ready)
 	_, _ = w.Write([]byte(`}`))
+}
+
+// Ready → GET /activities/{id}/ready?wiring=N : the ready copy of one wiring,
+// without the bundle or its assets. This is the client's "fetch a fresh copy
+// after a Bombers update" step. The wiring is REQUIRED here.
+//
+//	200 {"version": "<the game's version>", "ready": {code, contract, wiring, esbuild, parts}}
+//	404 activity_not_found (no such game) / 404 no_ready_copy (none for that wiring)
+func (h *Handler) Ready(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	wiring, ok := readycopy.WiringFromQuery(r.URL.Query(), true)
+	if !ok {
+		httpx.WriteError(w, http.StatusBadRequest, errInvalidWiring)
+		return
+	}
+	version, ready, err := ReadyCopy(r.Context(), h.pool, id, wiring)
+	if errors.Is(err, ErrNotFound) {
+		httpx.WriteError(w, http.StatusNotFound, errActivityNotFound)
+		return
+	}
+	if err != nil {
+		logx.Error("activities: ready %s: %v", id, err)
+		httpx.WriteError(w, http.StatusInternalServerError, "could not fetch ready copy")
+		return
+	}
+	if len(ready) == 0 {
+		httpx.WriteError(w, http.StatusNotFound, errNoReadyCopy)
+		return
+	}
+	v, _ := json.Marshal(version)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"version":` + string(v) + `,"ready":` + string(ready) + `}`))
 }
 
 // Asset → GET /activities/{id}/assets/* : the bytes, streamed THROUGH the
@@ -420,7 +491,12 @@ func (h *Handler) Publish(w http.ResponseWriter, r *http.Request) {
 
 	// BUILD BEFORE STORING: a source that will not build is refused and nothing
 	// is written.
-	built, err := readycopy.Build(readycopy.Game, raw, contract, h.engineTypeFunc(r.Context()))
+	// One copy per wiring a client in use speaks; the newest failing refuses the
+	// publish, an older one failing is logged and skipped (readycopy.BuildSet).
+	copies, err := readycopy.BuildAll(h.wirings(r.Context()), readycopy.Game, raw, contract, h.engineTypeFunc(r.Context()),
+		func(wv int, werr error) {
+			logx.Warn("activities: build %s for wiring %d skipped: %v", id, wv, werr)
+		})
 	if err != nil {
 		var be *readycopy.BuildError
 		if errors.As(err, &be) {
@@ -434,14 +510,8 @@ func (h *Handler) Publish(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, "could not build activity")
 		return
 	}
-	ready, err := MarshalCopy(built)
-	if err != nil {
-		logx.Error("activities: encode copy %s: %v", id, err)
-		httpx.WriteError(w, http.StatusInternalServerError, "could not publish activity")
-		return
-	}
 
-	if err := Upsert(r.Context(), h.pool, Record{ID: id, Name: name, Version: version, Bundle: raw, Contract: contract, Ready: ready}); err != nil {
+	if err := Upsert(r.Context(), h.pool, Record{ID: id, Name: name, Version: version, Bundle: raw, Contract: contract, Copies: copies}); err != nil {
 		logx.Error("activities: publish %s: %v", id, err)
 		httpx.WriteError(w, http.StatusInternalServerError, "could not publish activity")
 		return

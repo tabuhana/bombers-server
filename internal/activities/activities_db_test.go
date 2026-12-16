@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/tabuhana/bombers-server/internal/dbtest"
@@ -37,32 +41,53 @@ func tinyGame(id, marker, source string, extra map[string]any) []byte {
 // engine) and stores it the way the handler does.
 func publishGame(t *testing.T, pool *pgxpool.Pool, id string, raw []byte, contract int, engineTypes readycopy.EngineTypeFunc) {
 	t.Helper()
-	cp, err := readycopy.Build(readycopy.Game, raw, contract, engineTypes)
+	cp, err := readycopy.BuildAll([]int{readycopy.Wiring}, readycopy.Game, raw, contract, engineTypes, nil)
 	if err != nil {
 		t.Fatalf("build %s: %v", id, err)
 	}
-	ready, err := MarshalCopy(cp)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := Upsert(context.Background(), pool, Record{
-		ID: id, Name: "Game " + id, Version: "1.0.0", Bundle: raw, Contract: contract, Ready: ready,
+		ID: id, Name: "Game " + id, Version: "1.0.0", Bundle: raw, Contract: contract, Copies: cp,
 	}); err != nil {
 		t.Fatal(err)
 	}
 }
 
+// readyOf reads the stored copy of the newest wiring.
 func readyOf(t *testing.T, pool *pgxpool.Pool, id string) readycopy.Copy {
 	t.Helper()
-	var raw []byte
-	if err := pool.QueryRow(context.Background(), `SELECT ready FROM activities WHERE id = $1`, id).Scan(&raw); err != nil {
+	return copyOf(t, pool, id, readycopy.Wiring)
+}
+
+func copyOf(t *testing.T, pool *pgxpool.Pool, id string, wiring int) readycopy.Copy {
+	t.Helper()
+	c := readycopy.Copy{Wiring: wiring}
+	var parts []byte
+	if err := pool.QueryRow(context.Background(),
+		`SELECT contract, esbuild, code, parts FROM activity_ready_copies WHERE activity_id = $1 AND wiring = $2`, id, wiring).
+		Scan(&c.Contract, &c.Esbuild, &c.Code, &parts); err != nil {
 		t.Fatal(err)
 	}
-	var c readycopy.Copy
-	if err := json.Unmarshal(raw, &c); err != nil {
-		t.Fatalf("stored ready is not a copy: %v", err)
+	if err := json.Unmarshal(parts, &c.Parts); err != nil {
+		t.Fatalf("stored parts are not an array: %v", err)
 	}
 	return c
+}
+
+func copyCount(t *testing.T, pool *pgxpool.Pool, id string) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM activity_ready_copies WHERE activity_id = $1`, id).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// addFakeWiring2 stores a copy for a wiring this server cannot build, so the
+// per-wiring behaviour can be seen with more than one row.
+func addFakeWiring2(t *testing.T, pool *pgxpool.Pool, id string) {
+	t.Helper()
+	exec(t, pool, `INSERT INTO activity_ready_copies (activity_id, wiring, contract, esbuild, code) VALUES ($1, 2, 1, $2, 'WIRING2')`,
+		id, readycopy.EsbuildVersion)
 }
 
 func exec(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) {
@@ -102,6 +127,7 @@ func TestDBRepublishReplacesBothAndRestoresTheSource(t *testing.T) {
 	pool := dbtest.New(t)
 	ctx := context.Background()
 	publishGame(t, pool, "tiny", tinyGame("tiny", "first", "", nil), 1, nil)
+	addFakeWiring2(t, pool, "tiny")
 	before := readyOf(t, pool, "tiny").Code
 	if _, err := DeleteSource(ctx, pool, "tiny"); err != nil {
 		t.Fatal(err)
@@ -121,6 +147,32 @@ func TestDBRepublishReplacesBothAndRestoresTheSource(t *testing.T) {
 	if after := readyOf(t, pool, "tiny"); after.Code == before || after.Contract != 2 {
 		t.Fatalf("ready copy was not replaced: %+v", after)
 	}
+	// The replace is a replace: the old wiring-2 row is gone, not left behind.
+	if n := copyCount(t, pool, "tiny"); n != 1 {
+		t.Fatalf("%d rows after a republish, want 1", n)
+	}
+}
+
+// One row per wiring handed to the publish, and nothing else.
+func TestDBUpsertStoresOneRowPerWiring(t *testing.T) {
+	pool := dbtest.New(t)
+	raw := tinyGame("tiny", "one", "", nil)
+	base, err := readycopy.Build(readycopy.Game, raw, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	two := base
+	two.Wiring = 2
+	two.Code = "TWO"
+	if err := Upsert(context.Background(), pool, Record{ID: "tiny", Name: "Tiny", Version: "1.0.0", Bundle: raw, Contract: 1, Copies: []readycopy.Copy{base, two}}); err != nil {
+		t.Fatal(err)
+	}
+	if n := copyCount(t, pool, "tiny"); n != 2 {
+		t.Fatalf("%d rows, want 2", n)
+	}
+	if c := copyOf(t, pool, "tiny", 2); c.Code != "TWO" {
+		t.Fatalf("wiring 2 row: %+v", c)
+	}
 }
 
 func TestDBRebuildStale(t *testing.T) {
@@ -129,24 +181,46 @@ func TestDBRebuildStale(t *testing.T) {
 	publishGame(t, pool, "a-old", tinyGame("a-old", "a", "", nil), 1, nil)
 	publishGame(t, pool, "b-current", tinyGame("b-current", "b", "", nil), 1, nil)
 	publishGame(t, pool, "c-freed", tinyGame("c-freed", "c", "", nil), 1, nil)
+	publishGame(t, pool, "d-missing", tinyGame("d-missing", "d", "", nil), 1, nil)
 	if _, err := DeleteSource(ctx, pool, "c-freed"); err != nil {
 		t.Fatal(err)
 	}
-	exec(t, pool, `UPDATE activities SET ready = jsonb_set(ready, '{wiring}', '0') WHERE id IN ('a-old', 'c-freed')`)
-	exec(t, pool, `UPDATE activities SET ready = jsonb_set(ready, '{code}', '"SENTINEL"') WHERE id = 'b-current'`)
+	// a: built by another compiler. b: current, with a sentinel only a rebuild
+	// would erase. c: stale too, but its source is gone. d: no copy at all.
+	exec(t, pool, `UPDATE activity_ready_copies SET esbuild = '0.0.1' WHERE activity_id IN ('a-old', 'c-freed')`)
+	exec(t, pool, `UPDATE activity_ready_copies SET code = 'SENTINEL' WHERE activity_id = 'b-current'`)
+	exec(t, pool, `DELETE FROM activity_ready_copies WHERE activity_id = 'd-missing'`)
 
-	built, failed, err := RebuildStale(ctx, pool, false, engineTypes(pool))
-	if err != nil || built != 1 || failed != 0 {
-		t.Fatalf("built %d failed %d err %v, want 1 and 0", built, failed, err)
+	built, failed, err := RebuildStale(ctx, pool, false, []int{readycopy.Wiring}, engineTypes(pool))
+	if err != nil || built != 2 || failed != 0 {
+		t.Fatalf("built %d failed %d err %v, want 2 and 0", built, failed, err)
 	}
-	if c := readyOf(t, pool, "a-old"); c.Wiring != readycopy.Wiring {
+	if c := readyOf(t, pool, "a-old"); c.Esbuild != readycopy.EsbuildVersion {
 		t.Fatalf("a stale copy was not rebuilt: %+v", c)
+	}
+	if c := readyOf(t, pool, "d-missing"); c.Code == "" {
+		t.Fatalf("a missing copy was not built: %+v", c)
 	}
 	if c := readyOf(t, pool, "b-current"); c.Code != "SENTINEL" {
 		t.Fatal("a current copy was rebuilt")
 	}
-	if c := readyOf(t, pool, "c-freed"); c.Wiring != 0 {
+	if c := readyOf(t, pool, "c-freed"); c.Esbuild != "0.0.1" {
 		t.Fatal("a row whose source was deleted was touched")
+	}
+}
+
+// A rebuild leaves the wirings it was not asked for alone.
+func TestDBRebuildLeavesOtherWiringsAlone(t *testing.T) {
+	pool := dbtest.New(t)
+	publishGame(t, pool, "tiny", tinyGame("tiny", "one", "", nil), 1, nil)
+	addFakeWiring2(t, pool, "tiny")
+
+	built, failed, err := RebuildStale(context.Background(), pool, true, []int{readycopy.Wiring}, engineTypes(pool))
+	if err != nil || built != 1 || failed != 0 {
+		t.Fatalf("built %d failed %d err %v", built, failed, err)
+	}
+	if c := copyOf(t, pool, "tiny", 2); c.Code != "WIRING2" {
+		t.Fatalf("a wiring that was not asked for was touched: %+v", c)
 	}
 }
 
@@ -171,13 +245,13 @@ func TestDBRebuildStaleUsesTheEnginesType(t *testing.T) {
 	publishGame(t, pool, "uses-engine", raw, 1, func(id string) (string, bool, error) {
 		return engines.TypeOf(ctx, pool, id)
 	})
-	exec(t, pool, `UPDATE activities SET ready = jsonb_set(ready, '{wiring}', '0') WHERE id = 'uses-engine'`)
+	exec(t, pool, `UPDATE activity_ready_copies SET esbuild = '0.0.1' WHERE activity_id = 'uses-engine'`)
 
-	built, failed, err := RebuildStale(ctx, pool, false, engineTypes(pool))
+	built, failed, err := RebuildStale(ctx, pool, false, nil, engineTypes(pool))
 	if err != nil || built != 1 || failed != 0 {
 		t.Fatalf("built %d failed %d err %v, want 1 and 0", built, failed, err)
 	}
-	if c := readyOf(t, pool, "uses-engine"); c.Wiring != readycopy.Wiring {
+	if c := readyOf(t, pool, "uses-engine"); c.Esbuild != readycopy.EsbuildVersion {
 		t.Fatalf("not rebuilt: %+v", c)
 	}
 }
@@ -195,27 +269,26 @@ func TestDBRebuildStaleSkipsAGameWhoseEngineIsUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ready, _ := MarshalCopy(cp)
 	ghost := tinyGame("a-ghost", "x", "", map[string]any{
 		"requiresEngine": map[string]any{"id": "no-such-engine", "version": "1.0.0"},
 	})
-	if err := Upsert(ctx, pool, Record{ID: "a-ghost", Name: "Ghost", Version: "1.0.0", Bundle: ghost, Contract: 1, Ready: ready}); err != nil {
+	if err := Upsert(ctx, pool, Record{ID: "a-ghost", Name: "Ghost", Version: "1.0.0", Bundle: ghost, Contract: 1, Copies: []readycopy.Copy{cp}}); err != nil {
 		t.Fatal(err)
 	}
 	publishGame(t, pool, "b-plain", tinyGame("b-plain", "y", "", nil), 1, nil)
-	exec(t, pool, `UPDATE activities SET ready = jsonb_set(ready, '{wiring}', '0')`)
+	exec(t, pool, `UPDATE activity_ready_copies SET esbuild = '0.0.1'`)
 
-	built, failed, err := RebuildStale(ctx, pool, false, engineTypes(pool))
+	built, failed, err := RebuildStale(ctx, pool, false, nil, engineTypes(pool))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if built != 1 || failed != 1 {
 		t.Fatalf("built %d failed %d, want 1 and 1", built, failed)
 	}
-	if c := readyOf(t, pool, "a-ghost"); c.Wiring != 0 {
+	if c := readyOf(t, pool, "a-ghost"); c.Esbuild != "0.0.1" {
 		t.Fatal("the unbuildable game's row was changed")
 	}
-	if c := readyOf(t, pool, "b-plain"); c.Wiring != readycopy.Wiring {
+	if c := readyOf(t, pool, "b-plain"); c.Esbuild != readycopy.EsbuildVersion {
 		t.Fatal("the rebuild did not carry on after the failure")
 	}
 }
@@ -229,12 +302,14 @@ func TestDBDeleteSource(t *testing.T) {
 	}
 
 	publishGame(t, pool, "tiny", tinyGame("tiny", "one", "", nil), 1, nil)
-	exec(t, pool, `UPDATE activities SET ready = NULL WHERE id = 'tiny'`)
+	// No copy of the newest wiring: refused (a copy of another wiring is not enough).
+	exec(t, pool, `DELETE FROM activity_ready_copies WHERE activity_id = 'tiny'`)
+	addFakeWiring2(t, pool, "tiny")
 	if _, err := DeleteSource(ctx, pool, "tiny"); !errors.Is(err, ErrNoReadyCopy) {
 		t.Fatalf("no copy: %v", err)
 	}
 	publishGame(t, pool, "tiny", tinyGame("tiny", "one", "", nil), 1, nil)
-	exec(t, pool, `UPDATE activities SET ready = jsonb_set(ready, '{wiring}', '0') WHERE id = 'tiny'`)
+	exec(t, pool, `UPDATE activity_ready_copies SET esbuild = '0.0.1' WHERE activity_id = 'tiny'`)
 	if _, err := DeleteSource(ctx, pool, "tiny"); !errors.Is(err, ErrNoReadyCopy) {
 		t.Fatalf("stale copy: %v", err)
 	}
@@ -284,11 +359,163 @@ func TestDBRemoveWithFreedRemovesRowAndStoredAssets(t *testing.T) {
 	if ok, _ := Exists(ctx, pool, "tiny"); ok {
 		t.Fatal("the row is still there")
 	}
+	// The foreign key took the copies with the game.
+	if n := copyCount(t, pool, "tiny"); n != 0 {
+		t.Fatalf("%d copies outlived their game", n)
+	}
 	if keys, err := store.ListObjects(ctx, "activities/tiny/"); err != nil || len(keys) != 0 {
 		t.Fatalf("stored assets left: %v %v", keys, err)
 	}
 	removed, freed, err = RemoveWithFreed(ctx, pool, store, "tiny")
 	if err != nil || removed || freed != 0 {
 		t.Fatalf("second removal: removed %v freed %d err %v", removed, freed, err)
+	}
+}
+
+// ready_bytes is every copy's code; has_ready/stale describe the newest wiring.
+func TestDBAdminItemsSumsEveryCopy(t *testing.T) {
+	pool := dbtest.New(t)
+	ctx := context.Background()
+	publishGame(t, pool, "tiny", tinyGame("tiny", "one", "", nil), 1, nil)
+	one := len(readyOf(t, pool, "tiny").Code)
+	addFakeWiring2(t, pool, "tiny")
+
+	items, err := AdminItems(ctx, pool)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("items %v err %v", items, err)
+	}
+	if want := int64(one + len("WIRING2")); items[0].ReadyBytes != want {
+		t.Fatalf("ready_bytes %d, want %d", items[0].ReadyBytes, want)
+	}
+	if !items[0].HasReady || items[0].ReadyStale {
+		t.Fatalf("newest-wiring state: %+v", items[0])
+	}
+	exec(t, pool, `DELETE FROM activity_ready_copies WHERE activity_id = 'tiny' AND wiring = 1`)
+	items, _ = AdminItems(ctx, pool)
+	if items[0].HasReady || items[0].ReadyBytes != int64(len("WIRING2")) {
+		t.Fatalf("only an older copy: %+v", items[0])
+	}
+}
+
+func readRouter(pool *pgxpool.Pool) http.Handler {
+	h := NewHandler(pool, nil)
+	r := chi.NewRouter()
+	r.Get("/activities/{id}/bundle", h.Download)
+	r.Get("/activities/{id}/ready", h.Ready)
+	return r
+}
+
+func get(t *testing.T, h http.Handler, path string) (int, map[string]json.RawMessage) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	var body map[string]json.RawMessage
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	return rec.Code, body
+}
+
+func TestDBBundleServesTheCopyOfTheWiringAsked(t *testing.T) {
+	pool := dbtest.New(t)
+	publishGame(t, pool, "tiny", tinyGame("tiny", "one", "", nil), 1, nil)
+	addFakeWiring2(t, pool, "tiny")
+	h := readRouter(pool)
+
+	// Absent means 1.
+	code, body := get(t, h, "/activities/tiny/bundle")
+	if code != 200 {
+		t.Fatalf("bundle: %d", code)
+	}
+	var c readycopy.Copy
+	if err := json.Unmarshal(body["ready"], &c); err != nil || c.Wiring != 1 || c.Code == "" {
+		t.Fatalf("default ready: %s (%v)", body["ready"], err)
+	}
+	code, body = get(t, h, "/activities/tiny/bundle?wiring=2")
+	if code != 200 || !strings.Contains(string(body["ready"]), "WIRING2") {
+		t.Fatalf("wiring 2: %d %s", code, body["ready"])
+	}
+	// A wiring with no copy: no `ready` key at all, the rest unchanged.
+	code, body = get(t, h, "/activities/tiny/bundle?wiring=3")
+	if code != 200 {
+		t.Fatalf("wiring 3: %d", code)
+	}
+	if _, has := body["ready"]; has {
+		t.Fatalf("ready should be absent: %s", body["ready"])
+	}
+	if _, has := body["bundle"]; !has {
+		t.Fatal("the rest of the answer should still be there")
+	}
+	for _, q := range []string{"wiring=0", "wiring=abc", "wiring=", "wiring=1001", "wiring=-1"} {
+		code, body := get(t, h, "/activities/tiny/bundle?"+q)
+		if code != 400 || string(body["error"]) != `"invalid_wiring"` {
+			t.Fatalf("%s: %d %s", q, code, body["error"])
+		}
+	}
+}
+
+func TestDBReadyRoute(t *testing.T) {
+	pool := dbtest.New(t)
+	publishGame(t, pool, "tiny", tinyGame("tiny", "one", "", nil), 4, nil)
+	h := readRouter(pool)
+
+	code, body := get(t, h, "/activities/tiny/ready?wiring=1")
+	if code != 200 || string(body["version"]) != `"1.0.0"` {
+		t.Fatalf("ready: %d %s", code, body["version"])
+	}
+	var c readycopy.Copy
+	if err := json.Unmarshal(body["ready"], &c); err != nil || c.Wiring != 1 || c.Contract != 4 || c.Code == "" || c.Esbuild == "" || c.Parts == nil {
+		t.Fatalf("copy: %s (%v)", body["ready"], err)
+	}
+
+	code, body = get(t, h, "/activities/tiny/ready?wiring=2")
+	if code != 404 || string(body["error"]) != `"no_ready_copy"` {
+		t.Fatalf("no copy: %d %s", code, body["error"])
+	}
+	code, body = get(t, h, "/activities/nothing/ready?wiring=1")
+	if code != 404 || string(body["error"]) != `"activity_not_found"` {
+		t.Fatalf("unknown game: %d %s", code, body["error"])
+	}
+	for _, p := range []string{"/activities/tiny/ready", "/activities/tiny/ready?wiring=x", "/activities/tiny/ready?wiring=0"} {
+		code, body = get(t, h, p)
+		if code != 400 || string(body["error"]) != `"invalid_wiring"` {
+			t.Fatalf("%s: %d %s", p, code, body["error"])
+		}
+	}
+}
+
+// The migration's INSERT … SELECT copies a stored `ready` value into the new
+// table. goose has already run the migration (against an empty database) by the
+// time a test can insert anything, so the test takes the statement out of the
+// migration file and runs it by hand.
+func TestDBMigrationCopiesAnExistingReadyValue(t *testing.T) {
+	pool := dbtest.New(t)
+	exec(t, pool, `INSERT INTO activities (id, name, version, bundle, ready) VALUES
+	  ('has', 'Has', '1', '{}', '{"code":"CODE","contract":3,"wiring":1,"esbuild":"0.28.1","parts":["a"]}'),
+	  ('half', 'Half', '1', '{}', '{"code":"CODE"}'),
+	  ('none', 'None', '1', '{}', NULL)`)
+
+	sql, err := os.ReadFile("../../migrations/20261216140000_ready_copies_per_wiring.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(sql)
+	start := strings.Index(text, "INSERT INTO activity_ready_copies")
+	if start < 0 {
+		t.Fatal("the migration's game INSERT … SELECT was not found")
+	}
+	end := strings.Index(text[start:], ";")
+	if end < 0 {
+		t.Fatal("the migration's game INSERT … SELECT has no end")
+	}
+	exec(t, pool, text[start:start+end])
+
+	if n := copyCount(t, pool, "has"); n != 1 {
+		t.Fatalf("a complete ready value should become one row, got %d", n)
+	}
+	c := copyOf(t, pool, "has", 1)
+	if c.Code != "CODE" || c.Contract != 3 || c.Esbuild != "0.28.1" || len(c.Parts) != 1 || c.Parts[0] != "a" {
+		t.Fatalf("copied wrong: %+v", c)
+	}
+	if copyCount(t, pool, "half") != 0 || copyCount(t, pool, "none") != 0 {
+		t.Fatal("an incomplete or missing ready value must not become a row")
 	}
 }

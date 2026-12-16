@@ -295,6 +295,7 @@ func (h *Handler) DeleteItem(w http.ResponseWriter, r *http.Request) {
 // operator can see how much room a person's pictures take and never what was said.
 const usersSQL = `
 SELECT u.id, u.username, u.created_at, u.last_seen_at, u.is_admin, u.banned_at IS NOT NULL,
+       u.client_version, u.client_wiring,
        COALESCE((SELECT SUM(um.size_bytes) FROM user_media um WHERE um.user_id = u.id), 0)::bigint,
        COALESCE((SELECT SUM((pm.payload->>'size')::bigint) FROM messages pm
                  WHERE pm.sender_id = u.id AND pm.kind = 'image' AND pm.deleted_at IS NULL), 0)::bigint
@@ -309,14 +310,18 @@ type userStorage struct {
 }
 
 type userRow struct {
-	ID           string      `json:"id"`
-	Username     string      `json:"username"`
-	CreatedAt    time.Time   `json:"created_at"`
-	LastSeenAt   *time.Time  `json:"last_seen_at"`
-	Online       bool        `json:"online"`
-	IsAdmin      bool        `json:"is_admin"`
-	Banned       bool        `json:"banned"`
-	StorageBytes userStorage `json:"storage_bytes"`
+	ID         string     `json:"id"`
+	Username   string     `json:"username"`
+	CreatedAt  time.Time  `json:"created_at"`
+	LastSeenAt *time.Time `json:"last_seen_at"`
+	Online     bool       `json:"online"`
+	IsAdmin    bool       `json:"is_admin"`
+	Banned     bool       `json:"banned"`
+	// The Bombers version and ready-copy wiring this person's client last stated;
+	// null until it has (a 0.4.0 client states neither).
+	ClientVersion *string     `json:"client_version"`
+	ClientWiring  *int        `json:"client_wiring"`
+	StorageBytes  userStorage `json:"storage_bytes"`
 }
 
 // Users → GET /admin/users
@@ -333,7 +338,7 @@ func (h *Handler) Users(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var u userRow
 		if err := rows.Scan(&u.ID, &u.Username, &u.CreatedAt, &u.LastSeenAt, &u.IsAdmin, &u.Banned,
-			&u.StorageBytes.ProfileMedia, &u.StorageBytes.DMPictures); err != nil {
+			&u.ClientVersion, &u.ClientWiring, &u.StorageBytes.ProfileMedia, &u.StorageBytes.DMPictures); err != nil {
 			logx.Error("adminapi: scan user: %v", err)
 			httpx.WriteError(w, http.StatusInternalServerError, "could not list users")
 			return

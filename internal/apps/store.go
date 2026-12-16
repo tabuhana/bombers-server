@@ -192,50 +192,70 @@ func Bundle(ctx context.Context, db dbExecutor, id string) (json.RawMessage, err
 	return bundle, nil
 }
 
-// BundleAndReady returns the stored source and the ready copy beside it (nil
-// when the item has none yet), or pgx.ErrNoRows for an unknown id.
-func BundleAndReady(ctx context.Context, db dbExecutor, id string) (bundle, ready json.RawMessage, err error) {
-	if err := db.QueryRow(ctx, `SELECT bundle, ready FROM apps WHERE id = $1`, id).Scan(&bundle, &ready); err != nil {
+// ── ready copies ─────────────────────────────────────────────────────────────
+//
+// An app has ONE COPY PER WIRING in app_ready_copies (primary key app_id +
+// wiring): a client can only run a store item from a copy of ITS wiring, so the
+// server keeps one for every wiring a client still in use speaks. The old
+// `apps.ready` column is no longer read or written.
+
+// BundleAndReady returns the stored source and the ready copy of one wiring
+// beside it (nil when the item has no copy of that wiring), or pgx.ErrNoRows for
+// an unknown id.
+func BundleAndReady(ctx context.Context, db dbExecutor, id string, wiring int) (bundle, ready json.RawMessage, err error) {
+	var c copyColumns
+	if err := db.QueryRow(ctx, `
+SELECT a.bundle, c.contract, c.esbuild, c.code, c.parts
+FROM apps a
+LEFT JOIN app_ready_copies c ON c.app_id = a.id AND c.wiring = $2
+WHERE a.id = $1`, id, wiring).Scan(&bundle, &c.contract, &c.esbuild, &c.code, &c.parts); err != nil {
 		return nil, nil, err
 	}
-	return bundle, ready, nil
+	ready, err = c.wire(wiring)
+	return bundle, ready, err
 }
 
-// A REPUBLISH REPLACES THE SOURCE AND THE READY COPY TOGETHER, in one statement,
-// and brings back a source an operator had freed: the new source is the one the
-// new copy was built from, so the two can never describe different code.
-const upsertSQL = `
-INSERT INTO apps (id, name, version, bundle, contract, ready, source_deleted_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, NULL, now())
-ON CONFLICT (id) DO UPDATE SET
-  name = EXCLUDED.name, version = EXCLUDED.version,
-  bundle = EXCLUDED.bundle, contract = EXCLUDED.contract,
-  ready = EXCLUDED.ready, source_deleted_at = NULL,
-  updated_at = now()
-`
-
-// PublishBuilt stores an already-validated, already-built bundle (publishes or
-// replaces it), keyed by its manifest id. The handler validates with
-// parseBundle and builds first, so a source that will not build is never stored.
-//
-// THE ID IS NOT CHECKED AGAINST THE NODE STORE, deliberately. An app replacing
-// a node of the same name is the normal case during the retirement, and the old
-// node has to keep serving everyone who still has it installed until an
-// operator takes it down by hand. Two tables, two ids, and the caller says
-// which store it is asking about.
-func PublishBuilt(ctx context.Context, db dbExecutor, info BundleInfo, raw []byte, contract int, ready readycopy.Copy) error {
-	readyJSON, err := marshalCopy(ready)
-	if err != nil {
-		return err
+// ReadyCopy returns the item's version and its copy of one wiring (nil when it
+// has none), or pgx.ErrNoRows for an unknown id.
+func ReadyCopy(ctx context.Context, db dbExecutor, id string, wiring int) (version string, ready json.RawMessage, err error) {
+	var c copyColumns
+	if err := db.QueryRow(ctx, `
+SELECT a.version, c.contract, c.esbuild, c.code, c.parts
+FROM apps a
+LEFT JOIN app_ready_copies c ON c.app_id = a.id AND c.wiring = $2
+WHERE a.id = $1`, id, wiring).Scan(&version, &c.contract, &c.esbuild, &c.code, &c.parts); err != nil {
+		return "", nil, err
 	}
-	if _, err := db.Exec(ctx, upsertSQL, info.ID, info.Name, info.Version, raw, contract, readyJSON); err != nil {
-		return fmt.Errorf("publish %s: %w", info.ID, err)
-	}
-	return nil
+	ready, err = c.wire(wiring)
+	return version, ready, err
 }
 
-// marshalCopy encodes a copy for the `ready` column, with Parts never nil so the
-// wire object always carries an array.
+// copyColumns is one copy's columns as a LEFT JOIN yields them: all nil when the
+// item has no copy of the wiring asked for.
+type copyColumns struct {
+	contract *int
+	esbuild  *string
+	code     *string
+	parts    []byte
+}
+
+// wire is the copy as the wire object (code, contract, wiring, esbuild, parts),
+// or nil when there is none.
+func (c copyColumns) wire(wiring int) (json.RawMessage, error) {
+	if c.code == nil || c.contract == nil || c.esbuild == nil {
+		return nil, nil
+	}
+	cp := readycopy.Copy{Code: *c.code, Contract: *c.contract, Wiring: wiring, Esbuild: *c.esbuild, Parts: []string{}}
+	if len(c.parts) > 0 {
+		if err := json.Unmarshal(c.parts, &cp.Parts); err != nil {
+			return nil, fmt.Errorf("decode stored parts: %w", err)
+		}
+	}
+	return marshalCopy(cp)
+}
+
+// marshalCopy encodes a copy as its wire object, with Parts never nil so it
+// always carries an array.
 func marshalCopy(c readycopy.Copy) ([]byte, error) {
 	if c.Parts == nil {
 		c.Parts = []string{}
@@ -247,52 +267,115 @@ func marshalCopy(c readycopy.Copy) ([]byte, error) {
 	return b, nil
 }
 
-// readyStale decodes a stored copy and says whether it should be rebuilt: no
-// copy, a copy that will not decode, or one built by other rules or a different
-// compiler.
-func readyStale(raw []byte) bool {
-	if len(raw) == 0 {
-		return true
+const insertCopySQL = `
+INSERT INTO app_ready_copies (app_id, wiring, contract, esbuild, code, parts, built_at)
+VALUES ($1, $2, $3, $4, $5, $6, now())
+ON CONFLICT (app_id, wiring) DO UPDATE SET
+  contract = EXCLUDED.contract, esbuild = EXCLUDED.esbuild,
+  code = EXCLUDED.code, parts = EXCLUDED.parts, built_at = now()
+`
+
+func partsJSON(c readycopy.Copy) ([]byte, error) {
+	if c.Parts == nil {
+		c.Parts = []string{}
 	}
-	var c readycopy.Copy
-	if err := json.Unmarshal(raw, &c); err != nil {
-		return true
-	}
-	return readycopy.Stale(c)
+	return json.Marshal(c.Parts)
 }
 
-// RebuildStale rebuilds the ready copy of every app whose source is kept and
-// whose copy is missing, unreadable or stale (or every such app when force).
+// A REPUBLISH REPLACES THE SOURCE AND EVERY READY COPY TOGETHER, in one
+// transaction, and brings back a source an operator had freed: the new source is
+// the one the new copies were built from, so the two can never describe
+// different code.
+const upsertSQL = `
+INSERT INTO apps (id, name, version, bundle, contract, source_deleted_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, NULL, now())
+ON CONFLICT (id) DO UPDATE SET
+  name = EXCLUDED.name, version = EXCLUDED.version,
+  bundle = EXCLUDED.bundle, contract = EXCLUDED.contract,
+  source_deleted_at = NULL, updated_at = now()
+`
+
+// PublishBuilt stores an already-validated, already-built bundle (publishes or
+// replaces it), keyed by its manifest id, with a copy per wiring in `copies`.
+// The handler validates with parseBundle and builds first, so a source that will
+// not build is never stored. The item's rows are REPLACED (deleted, then
+// inserted): a wiring no longer built is not left holding the old code.
+//
+// THE ID IS NOT CHECKED AGAINST THE NODE STORE, deliberately. An app replacing
+// a node of the same name is the normal case during the retirement, and the old
+// node has to keep serving everyone who still has it installed until an
+// operator takes it down by hand. Two tables, two ids, and the caller says
+// which store it is asking about.
+func PublishBuilt(ctx context.Context, pool *pgxpool.Pool, info BundleInfo, raw []byte, contract int, copies []readycopy.Copy) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("publish %s: %w", info.ID, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, upsertSQL, info.ID, info.Name, info.Version, raw, contract); err != nil {
+		return fmt.Errorf("publish %s: %w", info.ID, err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM app_ready_copies WHERE app_id = $1`, info.ID); err != nil {
+		return fmt.Errorf("publish %s: clear copies: %w", info.ID, err)
+	}
+	for _, c := range copies {
+		parts, err := partsJSON(c)
+		if err != nil {
+			return fmt.Errorf("publish %s: encode parts: %w", info.ID, err)
+		}
+		if _, err := tx.Exec(ctx, insertCopySQL, info.ID, c.Wiring, c.Contract, c.Esbuild, c.Code, parts); err != nil {
+			return fmt.Errorf("publish %s: store copy (wiring %d): %w", info.ID, c.Wiring, err)
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// RebuildStale builds the ready copies every app whose source is kept is missing
+// or has stale, for each wiring in `wirings` (the newest is always included; or
+// every one of them when force).
 //
 // The item's STORED contract is used and never changed: the number belongs to
 // the publishing client. A build that fails is logged, counted, and leaves the
 // old copy exactly where it was, so a bad source never costs anyone a working
 // app. An item whose source was deleted is skipped, because there is nothing
-// left to build from.
-func RebuildStale(ctx context.Context, pool *pgxpool.Pool, force bool) (built, failed int, err error) {
+// left to build from. A wiring not in `wirings` is neither built nor touched.
+func RebuildStale(ctx context.Context, pool *pgxpool.Pool, force bool, wirings []int) (built, failed int, err error) {
+	wirings = readycopy.WithNewest(wirings)
 	type candidate struct {
 		id       string
 		contract int
+		wiring   int
 	}
-	rows, err := pool.Query(ctx, `SELECT id, contract, ready FROM apps WHERE source_deleted_at IS NULL ORDER BY id`)
+	rows, err := pool.Query(ctx, `SELECT id, contract FROM apps WHERE source_deleted_at IS NULL ORDER BY id`)
 	if err != nil {
 		return 0, 0, fmt.Errorf("list apps to rebuild: %w", err)
 	}
-	var todo []candidate
+	type item struct {
+		id       string
+		contract int
+	}
+	var items []item
 	for rows.Next() {
-		var c candidate
-		var ready json.RawMessage
-		if err := rows.Scan(&c.id, &c.contract, &ready); err != nil {
+		var it item
+		if err := rows.Scan(&it.id, &it.contract); err != nil {
 			rows.Close()
 			return 0, 0, fmt.Errorf("scan app to rebuild: %w", err)
 		}
-		if force || readyStale(ready) {
-			todo = append(todo, c)
-		}
+		items = append(items, it)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return 0, 0, fmt.Errorf("iterate apps to rebuild: %w", err)
+	}
+	have, err := storedEsbuilds(ctx, pool)
+	if err != nil {
+		return 0, 0, err
+	}
+	var todo []candidate
+	for _, it := range items {
+		for _, w := range readycopy.NeedsBuild(wirings, have[it.id], force) {
+			todo = append(todo, candidate{it.id, it.contract, w})
+		}
 	}
 
 	// Rows are closed before any build starts: a build can take a while and the
@@ -310,23 +393,30 @@ func RebuildStale(ctx context.Context, pool *pgxpool.Pool, force bool) (built, f
 			failed++
 			continue
 		}
-		built1, berr := readycopy.Build(readycopy.App, bundle, c.contract, nil)
+		cp, berr := readycopy.BuildFor(c.wiring, readycopy.App, bundle, c.contract, nil)
 		if berr != nil {
-			logx.Warn("apps: rebuild %s: %v", c.id, berr)
+			logx.Warn("apps: rebuild %s (wiring %d): %v", c.id, c.wiring, berr)
 			failed++
 			continue
 		}
-		readyJSON, merr := marshalCopy(built1)
-		if merr != nil {
-			logx.Warn("apps: rebuild %s: %v", c.id, merr)
+		parts, perr := partsJSON(cp)
+		if perr != nil {
+			logx.Warn("apps: rebuild %s (wiring %d): %v", c.id, c.wiring, perr)
 			failed++
 			continue
 		}
 		// Only if the source it was built from is still the source: a republish
-		// that landed mid-build has its own, newer copy and wins.
-		tag, uerr := pool.Exec(ctx, `UPDATE apps SET ready = $2 WHERE id = $1 AND bundle = $3::jsonb AND source_deleted_at IS NULL`, c.id, readyJSON, []byte(bundle))
+		// that landed mid-build has its own, newer copies and wins.
+		tag, uerr := pool.Exec(ctx, `
+INSERT INTO app_ready_copies (app_id, wiring, contract, esbuild, code, parts, built_at)
+SELECT id, $2::int, $3::int, $4::text, $5::text, $6::jsonb, now() FROM apps
+WHERE id = $1 AND bundle = $7::jsonb AND source_deleted_at IS NULL
+ON CONFLICT (app_id, wiring) DO UPDATE SET
+  contract = EXCLUDED.contract, esbuild = EXCLUDED.esbuild,
+  code = EXCLUDED.code, parts = EXCLUDED.parts, built_at = now()`,
+			c.id, c.wiring, c.contract, cp.Esbuild, cp.Code, parts, []byte(bundle))
 		if uerr != nil {
-			logx.Warn("apps: rebuild %s: store copy: %v", c.id, uerr)
+			logx.Warn("apps: rebuild %s (wiring %d): store copy: %v", c.id, c.wiring, uerr)
 			failed++
 			continue
 		}
@@ -335,6 +425,29 @@ func RebuildStale(ctx context.Context, pool *pgxpool.Pool, force bool) (built, f
 		}
 	}
 	return built, failed, nil
+}
+
+// storedEsbuilds is, per app id, the compiler each stored copy was built with,
+// keyed by wiring. Only the compiler is read, never the code.
+func storedEsbuilds(ctx context.Context, pool *pgxpool.Pool) (map[string]map[int]string, error) {
+	rows, err := pool.Query(ctx, `SELECT app_id, wiring, esbuild FROM app_ready_copies`)
+	if err != nil {
+		return nil, fmt.Errorf("list stored app copies: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]map[int]string{}
+	for rows.Next() {
+		var id, esb string
+		var w int
+		if err := rows.Scan(&id, &w, &esb); err != nil {
+			return nil, fmt.Errorf("scan stored app copy: %w", err)
+		}
+		if out[id] == nil {
+			out[id] = map[int]string{}
+		}
+		out[id][w] = esb
+	}
+	return out, rows.Err()
 }
 
 // Unpublish removes an app from the store. Reports whether it existed.
@@ -350,7 +463,9 @@ func Unpublish(ctx context.Context, db dbExecutor, id string) (bool, error) {
 //
 // The sizes follow the one definition every store uses: source_bytes is the
 // stored bundle's text length (0 once the source is deleted), ready_bytes the
-// compiled code's length, and the asset figures come from app_assets.
+// compiled code's length summed over ALL the item's copies (it is database
+// bytes), and the asset figures come from app_assets. has_ready, wiring and
+// esbuild describe the copy for the NEWEST wiring.
 
 // ErrItemNotFound is an admin action on an app that is not published.
 var ErrItemNotFound = errors.New("app not found")
@@ -362,11 +477,12 @@ var ErrNoReadyCopy = errors.New("no current ready copy")
 const adminItemsSQL = `
 SELECT a.id, a.name, a.version,
        CASE WHEN a.source_deleted_at IS NULL THEN octet_length(a.bundle::text) ELSE 0 END,
-       COALESCE(octet_length(a.ready->>'code'), 0),
+       COALESCE((SELECT SUM(octet_length(rc.code)) FROM app_ready_copies rc WHERE rc.app_id = a.id), 0)::bigint,
        COALESCE(s.bytes, 0), COALESCE(s.n, 0),
-       a.ready IS NOT NULL, a.ready->>'wiring', a.ready->>'esbuild',
+       n.app_id IS NOT NULL, n.wiring::text, n.esbuild,
        a.contract, a.source_deleted_at IS NOT NULL, a.updated_at
 FROM apps a
+LEFT JOIN app_ready_copies n ON n.app_id = a.id AND n.wiring = $1
 LEFT JOIN (
   SELECT app_id, SUM(size_bytes)::bigint AS bytes, COUNT(*)::int AS n
   FROM app_assets GROUP BY app_id
@@ -376,7 +492,7 @@ ORDER BY a.name
 
 // AdminItems lists every app with its sizes and what may be done to it.
 func AdminItems(ctx context.Context, db dbExecutor) ([]types.StoreItem, error) {
-	rows, err := db.Query(ctx, adminItemsSQL)
+	rows, err := db.Query(ctx, adminItemsSQL, readycopy.Wiring)
 	if err != nil {
 		return nil, fmt.Errorf("list app items: %w", err)
 	}
@@ -402,14 +518,21 @@ func AdminItems(ctx context.Context, db dbExecutor) ([]types.StoreItem, error) {
 }
 
 // storedStale applies readycopy.Stale to the two fields the admin query lifts
-// out of the copy, so the listing never has to load the code itself.
+// out of a copy, so the listing never has to load the code itself.
 func storedStale(wiring, esbuild *string) bool {
 	if wiring == nil || esbuild == nil {
 		return true
 	}
-	return *wiring != strconv.Itoa(readycopy.Wiring) || *esbuild != readycopy.EsbuildVersion
+	w, err := strconv.Atoi(*wiring)
+	if err != nil {
+		return true
+	}
+	return readycopy.Stale(readycopy.Copy{Wiring: w, Esbuild: *esbuild})
 }
 
+// The freeing needs the NEWEST wiring's copy to exist: it is what a client on
+// the current Bombers runs, and a source freed without it leaves nothing to
+// rebuild it from. Older wirings' copies are kept as they are.
 const deleteSourceSQL = `
 WITH old AS (
   SELECT octet_length(bundle::text) AS n FROM apps WHERE id = $1 AND source_deleted_at IS NULL
@@ -417,18 +540,22 @@ WITH old AS (
 UPDATE apps
 SET bundle = jsonb_build_object('manifest', bundle->'manifest', 'files', '{}'::jsonb),
     source_deleted_at = now()
-WHERE id = $1 AND source_deleted_at IS NULL AND ready IS NOT NULL
+WHERE id = $1 AND source_deleted_at IS NULL
+  AND EXISTS (SELECT 1 FROM app_ready_copies WHERE app_id = $1 AND wiring = $2)
 RETURNING (SELECT n FROM old) - octet_length(bundle::text)
 `
 
-// DeleteSource frees an app's source and keeps only its ready copy. It refuses
-// when there would be nobody able to run it. Already deleted is a success that
-// frees nothing. The freeing is ONE statement, so source and flag never disagree.
+// DeleteSource frees an app's source and keeps only its ready copies. It refuses
+// when there would be nobody able to run it (no current copy for the newest
+// wiring). Already deleted is a success that frees nothing. The freeing is ONE
+// statement, so source and flag never disagree.
 func DeleteSource(ctx context.Context, db dbExecutor, id string) (freed int64, err error) {
 	var deleted bool
 	var wiring, esb *string
 	err = db.QueryRow(ctx,
-		`SELECT source_deleted_at IS NOT NULL, ready->>'wiring', ready->>'esbuild' FROM apps WHERE id = $1`, id).
+		`SELECT a.source_deleted_at IS NOT NULL, c.wiring::text, c.esbuild
+		 FROM apps a LEFT JOIN app_ready_copies c ON c.app_id = a.id AND c.wiring = $2
+		 WHERE a.id = $1`, id, readycopy.Wiring).
 		Scan(&deleted, &wiring, &esb)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, ErrItemNotFound
@@ -442,7 +569,7 @@ func DeleteSource(ctx context.Context, db dbExecutor, id string) (freed int64, e
 	if storedStale(wiring, esb) {
 		return 0, ErrNoReadyCopy
 	}
-	err = db.QueryRow(ctx, deleteSourceSQL, id).Scan(&freed)
+	err = db.QueryRow(ctx, deleteSourceSQL, id, readycopy.Wiring).Scan(&freed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, nil // changed under us (republished or freed); nothing was freed here
 	}
@@ -458,7 +585,7 @@ func DeleteSource(ctx context.Context, db dbExecutor, id string) (freed int64, e
 func RemoveWithFreed(ctx context.Context, db dbExecutor, storage media.Store, id string) (removed bool, freed int64, err error) {
 	err = db.QueryRow(ctx, `
 SELECT (CASE WHEN a.source_deleted_at IS NULL THEN octet_length(a.bundle::text) ELSE 0 END)::bigint
-     + COALESCE(octet_length(a.ready->>'code'), 0)
+     + COALESCE((SELECT SUM(octet_length(code)) FROM app_ready_copies WHERE app_id = a.id), 0)::bigint
      + COALESCE((SELECT SUM(size_bytes) FROM app_assets WHERE app_id = a.id), 0)::bigint
 FROM apps a WHERE a.id = $1`, id).Scan(&freed)
 	if errors.Is(err, pgx.ErrNoRows) {

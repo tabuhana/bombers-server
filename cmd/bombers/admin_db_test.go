@@ -94,7 +94,7 @@ func seedStores(t *testing.T, pool *pgxpool.Pool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := apps.PublishBuilt(ctx, pool, apps.BundleInfo{ID: "notes", Name: "Notes", Version: "1.0.0"}, appRaw, 1, appCopy); err != nil {
+	if err := apps.PublishBuilt(ctx, pool, apps.BundleInfo{ID: "notes", Name: "Notes", Version: "1.0.0"}, appRaw, 1, []readycopy.Copy{appCopy}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -103,8 +103,7 @@ func seedStores(t *testing.T, pool *pgxpool.Pool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gameReady, _ := activities.MarshalCopy(gameCopy)
-	if err := activities.Upsert(ctx, pool, activities.Record{ID: "tiny", Name: "Tiny", Version: "1.0.0", Bundle: gameRaw, Contract: 1, Ready: gameReady}); err != nil {
+	if err := activities.Upsert(ctx, pool, activities.Record{ID: "tiny", Name: "Tiny", Version: "1.0.0", Bundle: gameRaw, Contract: 1, Copies: []readycopy.Copy{gameCopy}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -221,6 +220,13 @@ func TestDBAdminDataView(t *testing.T) {
 	for _, raw := range users["users"].([]any) {
 		u := raw.(map[string]any)
 		s := u["storage_bytes"].(map[string]any)
+		// Nobody has stated a client here, so both fields are present and null.
+		if v, has := u["client_version"]; !has || v != nil {
+			t.Fatalf("%v client_version: %v (present %v)", u["username"], v, has)
+		}
+		if v, has := u["client_wiring"]; !has || v != nil {
+			t.Fatalf("%v client_wiring: %v (present %v)", u["username"], v, has)
+		}
 		switch u["username"] {
 		case "alice":
 			if s["profile_media"] != float64(500) || s["dm_pictures"] != float64(1000) || s["total"] != float64(1500) {

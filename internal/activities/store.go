@@ -42,9 +42,10 @@ type Record struct {
 	// Contract is the number the PUBLISHING client sent; the server stores it and
 	// stamps it on every copy it builds, and never derives or raises it.
 	Contract int
-	// Ready is the compiled copy as JSON; nil when the game has none yet. List
-	// leaves it unread (the catalogue never needs the code); Get fills it.
-	Ready json.RawMessage
+	// Copies are the ready copies Upsert stores, one per wiring, REPLACING the
+	// game's rows in activity_ready_copies. Only Upsert reads it; Get and List
+	// leave it empty (a copy is read with ReadyCopy).
+	Copies []readycopy.Copy
 	// SourceDeleted is true once the operator freed the source and kept only the
 	// ready copy.
 	SourceDeleted bool
@@ -110,23 +111,39 @@ func ValidAssetPath(p string) bool {
 	return true
 }
 
-// A REPUBLISH REPLACES THE SOURCE AND THE READY COPY TOGETHER and brings back a
-// source an operator had freed: the new copy was built from the new source.
+// A REPUBLISH REPLACES THE SOURCE AND EVERY READY COPY TOGETHER and brings back
+// a source an operator had freed: the new copies were built from the new source.
 const upsertSQL = `
-INSERT INTO activities (id, name, version, bundle, contract, ready, source_deleted_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, NULL, NOW())
+INSERT INTO activities (id, name, version, bundle, contract, source_deleted_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, NULL, NOW())
 ON CONFLICT (id) DO UPDATE SET
   name              = EXCLUDED.name,
   version           = EXCLUDED.version,
   bundle            = EXCLUDED.bundle,
   contract          = EXCLUDED.contract,
-  ready             = EXCLUDED.ready,
   source_deleted_at = NULL,
   updated_at        = NOW()
 `
 
-// Upsert publishes (or republishes) an activity, with the ready copy it was
-// built into (rec.Ready) and the contract its publisher sent.
+const insertCopySQL = `
+INSERT INTO activity_ready_copies (activity_id, wiring, contract, esbuild, code, parts, built_at)
+VALUES ($1, $2, $3, $4, $5, $6, now())
+ON CONFLICT (activity_id, wiring) DO UPDATE SET
+  contract = EXCLUDED.contract, esbuild = EXCLUDED.esbuild,
+  code = EXCLUDED.code, parts = EXCLUDED.parts, built_at = now()
+`
+
+func partsJSON(c readycopy.Copy) ([]byte, error) {
+	if c.Parts == nil {
+		c.Parts = []string{}
+	}
+	return json.Marshal(c.Parts)
+}
+
+// Upsert publishes (or republishes) an activity, with the ready copies it was
+// built into (rec.Copies, one per wiring) and the contract its publisher sent.
+// The game's copy rows are REPLACED (deleted, then inserted) in the same
+// transaction as the bundle write.
 func Upsert(ctx context.Context, pool *pgxpool.Pool, rec Record) error {
 	if len(rec.Bundle) > maxBundleBytes {
 		return fmt.Errorf("bundle is %d bytes; the limit is %d", len(rec.Bundle), maxBundleBytes)
@@ -135,18 +152,64 @@ func Upsert(ctx context.Context, pool *pgxpool.Pool, rec Record) error {
 	if contract < 1 {
 		contract = 1
 	}
-	var ready []byte // nil → SQL NULL: no copy
-	if len(rec.Ready) > 0 {
-		ready = rec.Ready
-	}
-	if _, err := pool.Exec(ctx, upsertSQL, rec.ID, rec.Name, rec.Version, rec.Bundle, contract, ready); err != nil {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
 		return fmt.Errorf("publish activity: %w", err)
 	}
-	return nil
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, upsertSQL, rec.ID, rec.Name, rec.Version, rec.Bundle, contract); err != nil {
+		return fmt.Errorf("publish activity: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM activity_ready_copies WHERE activity_id = $1`, rec.ID); err != nil {
+		return fmt.Errorf("publish activity: clear copies: %w", err)
+	}
+	for _, c := range rec.Copies {
+		parts, err := partsJSON(c)
+		if err != nil {
+			return fmt.Errorf("publish activity: encode parts: %w", err)
+		}
+		if _, err := tx.Exec(ctx, insertCopySQL, rec.ID, c.Wiring, c.Contract, c.Esbuild, c.Code, parts); err != nil {
+			return fmt.Errorf("publish activity: store copy (wiring %d): %w", c.Wiring, err)
+		}
+	}
+	return tx.Commit(ctx)
 }
 
-// MarshalCopy encodes a ready copy for Record.Ready, with Parts never nil so the
-// wire object always carries an array.
+// ReadyCopy returns the game's version and its copy of one wiring as the wire
+// object (nil when it has none), or ErrNotFound for an unknown id.
+func ReadyCopy(ctx context.Context, pool *pgxpool.Pool, id string, wiring int) (version string, ready json.RawMessage, err error) {
+	var (
+		contract *int
+		esbuild  *string
+		code     *string
+		parts    []byte
+	)
+	err = pool.QueryRow(ctx, `
+SELECT a.version, c.contract, c.esbuild, c.code, c.parts
+FROM activities a
+LEFT JOIN activity_ready_copies c ON c.activity_id = a.id AND c.wiring = $2
+WHERE a.id = $1`, id, wiring).Scan(&version, &contract, &esbuild, &code, &parts)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil, ErrNotFound
+	}
+	if err != nil {
+		return "", nil, fmt.Errorf("get ready copy: %w", err)
+	}
+	if code == nil || contract == nil || esbuild == nil {
+		return version, nil, nil
+	}
+	cp := readycopy.Copy{Code: *code, Contract: *contract, Wiring: wiring, Esbuild: *esbuild, Parts: []string{}}
+	if len(parts) > 0 {
+		if err := json.Unmarshal(parts, &cp.Parts); err != nil {
+			return "", nil, fmt.Errorf("decode stored parts: %w", err)
+		}
+	}
+	ready, err = MarshalCopy(cp)
+	return version, ready, err
+}
+
+// MarshalCopy encodes a ready copy as its wire object, with Parts never nil so
+// it always carries an array.
 func MarshalCopy(c readycopy.Copy) (json.RawMessage, error) {
 	if c.Parts == nil {
 		c.Parts = []string{}
@@ -192,11 +255,11 @@ func List(ctx context.Context, pool *pgxpool.Pool) ([]Record, error) {
 	return out, rows.Err()
 }
 
-const getSQL = `SELECT id, name, version, bundle, contract, ready, source_deleted_at IS NOT NULL FROM activities WHERE id = $1`
+const getSQL = `SELECT id, name, version, bundle, contract, source_deleted_at IS NOT NULL FROM activities WHERE id = $1`
 
 func Get(ctx context.Context, pool *pgxpool.Pool, id string) (*Record, error) {
 	var r Record
-	err := pool.QueryRow(ctx, getSQL, id).Scan(&r.ID, &r.Name, &r.Version, &r.Bundle, &r.Contract, &r.Ready, &r.SourceDeleted)
+	err := pool.QueryRow(ctx, getSQL, id).Scan(&r.ID, &r.Name, &r.Version, &r.Bundle, &r.Contract, &r.SourceDeleted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -206,49 +269,51 @@ func Get(ctx context.Context, pool *pgxpool.Pool, id string) (*Record, error) {
 	return &r, nil
 }
 
-// readyStale decodes a stored copy and says whether it should be rebuilt: none,
-// unreadable, or built by other rules or a different compiler.
-func readyStale(raw []byte) bool {
-	if len(raw) == 0 {
-		return true
-	}
-	var c readycopy.Copy
-	if err := json.Unmarshal(raw, &c); err != nil {
-		return true
-	}
-	return readycopy.Stale(c)
-}
-
-// RebuildStale rebuilds the ready copy of every game whose source is kept and
-// whose copy is missing, unreadable or stale (or every such game when force).
+// RebuildStale builds the ready copies every game whose source is kept is missing
+// or has stale, for each wiring in `wirings` (the newest is always included; or
+// every one of them when force).
 //
 // The item's STORED contract is used and never changed: the number belongs to
 // the publishing client. A failed build is logged, counted and leaves the old
-// copy where it was. A game whose source was deleted is skipped.
-func RebuildStale(ctx context.Context, pool *pgxpool.Pool, force bool, engineTypes func(ctx context.Context, id string) (string, bool, error)) (built, failed int, err error) {
+// copy where it was. A game whose source was deleted is skipped. A wiring not in
+// `wirings` is neither built nor touched.
+func RebuildStale(ctx context.Context, pool *pgxpool.Pool, force bool, wirings []int, engineTypes func(ctx context.Context, id string) (string, bool, error)) (built, failed int, err error) {
+	wirings = readycopy.WithNewest(wirings)
 	type candidate struct {
 		id       string
 		contract int
+		wiring   int
 	}
-	rows, err := pool.Query(ctx, `SELECT id, contract, ready FROM activities WHERE source_deleted_at IS NULL ORDER BY id`)
+	rows, err := pool.Query(ctx, `SELECT id, contract FROM activities WHERE source_deleted_at IS NULL ORDER BY id`)
 	if err != nil {
 		return 0, 0, fmt.Errorf("list games to rebuild: %w", err)
 	}
-	var todo []candidate
+	type item struct {
+		id       string
+		contract int
+	}
+	var items []item
 	for rows.Next() {
-		var c candidate
-		var ready json.RawMessage
-		if err := rows.Scan(&c.id, &c.contract, &ready); err != nil {
+		var it item
+		if err := rows.Scan(&it.id, &it.contract); err != nil {
 			rows.Close()
 			return 0, 0, fmt.Errorf("scan game to rebuild: %w", err)
 		}
-		if force || readyStale(ready) {
-			todo = append(todo, c)
-		}
+		items = append(items, it)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return 0, 0, fmt.Errorf("iterate games to rebuild: %w", err)
+	}
+	have, err := storedEsbuilds(ctx, pool)
+	if err != nil {
+		return 0, 0, err
+	}
+	var todo []candidate
+	for _, it := range items {
+		for _, w := range readycopy.NeedsBuild(wirings, have[it.id], force) {
+			todo = append(todo, candidate{it.id, it.contract, w})
+		}
 	}
 
 	// Rows are closed before any build starts: a build can take a while and the
@@ -266,23 +331,30 @@ func RebuildStale(ctx context.Context, pool *pgxpool.Pool, force bool, engineTyp
 			failed++
 			continue
 		}
-		cp, berr := readycopy.Build(readycopy.Game, bundle, c.contract, engineTypeFunc(ctx, engineTypes))
+		cp, berr := readycopy.BuildFor(c.wiring, readycopy.Game, bundle, c.contract, engineTypeFunc(ctx, engineTypes))
 		if berr != nil {
-			logx.Warn("activities: rebuild %s: %v", c.id, berr)
+			logx.Warn("activities: rebuild %s (wiring %d): %v", c.id, c.wiring, berr)
 			failed++
 			continue
 		}
-		readyJSON, merr := MarshalCopy(cp)
-		if merr != nil {
-			logx.Warn("activities: rebuild %s: %v", c.id, merr)
+		parts, perr := partsJSON(cp)
+		if perr != nil {
+			logx.Warn("activities: rebuild %s (wiring %d): %v", c.id, c.wiring, perr)
 			failed++
 			continue
 		}
 		// Only if the source it was built from is still the source: a republish
-		// that landed mid-build has its own, newer copy and wins.
-		tag, uerr := pool.Exec(ctx, `UPDATE activities SET ready = $2 WHERE id = $1 AND bundle = $3::jsonb AND source_deleted_at IS NULL`, c.id, []byte(readyJSON), []byte(bundle))
+		// that landed mid-build has its own, newer copies and wins.
+		tag, uerr := pool.Exec(ctx, `
+INSERT INTO activity_ready_copies (activity_id, wiring, contract, esbuild, code, parts, built_at)
+SELECT id, $2::int, $3::int, $4::text, $5::text, $6::jsonb, now() FROM activities
+WHERE id = $1 AND bundle = $7::jsonb AND source_deleted_at IS NULL
+ON CONFLICT (activity_id, wiring) DO UPDATE SET
+  contract = EXCLUDED.contract, esbuild = EXCLUDED.esbuild,
+  code = EXCLUDED.code, parts = EXCLUDED.parts, built_at = now()`,
+			c.id, c.wiring, c.contract, cp.Esbuild, cp.Code, parts, []byte(bundle))
 		if uerr != nil {
-			logx.Warn("activities: rebuild %s: store copy: %v", c.id, uerr)
+			logx.Warn("activities: rebuild %s (wiring %d): store copy: %v", c.id, c.wiring, uerr)
 			failed++
 			continue
 		}
@@ -293,11 +365,36 @@ func RebuildStale(ctx context.Context, pool *pgxpool.Pool, force bool, engineTyp
 	return built, failed, nil
 }
 
+// storedEsbuilds is, per game id, the compiler each stored copy was built with,
+// keyed by wiring. Only the compiler is read, never the code.
+func storedEsbuilds(ctx context.Context, pool *pgxpool.Pool) (map[string]map[int]string, error) {
+	rows, err := pool.Query(ctx, `SELECT activity_id, wiring, esbuild FROM activity_ready_copies`)
+	if err != nil {
+		return nil, fmt.Errorf("list stored game copies: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]map[int]string{}
+	for rows.Next() {
+		var id, esb string
+		var w int
+		if err := rows.Scan(&id, &w, &esb); err != nil {
+			return nil, fmt.Errorf("scan stored game copy: %w", err)
+		}
+		if out[id] == nil {
+			out[id] = map[int]string{}
+		}
+		out[id][w] = esb
+	}
+	return out, rows.Err()
+}
+
 // ── admin data view ──────────────────────────────────────────────────────────
 //
 // Sizes follow the one definition every store uses: source_bytes is the stored
 // bundle's text length (0 once the source is deleted), ready_bytes the compiled
-// code's length, the asset figures come from activity_assets.
+// code's length summed over ALL the game's copies (it is database bytes), the
+// asset figures come from activity_assets. has_ready, wiring and esbuild
+// describe the copy for the NEWEST wiring.
 
 // ErrItemNotFound is an admin action on a game that is not published.
 var ErrItemNotFound = errors.New("game not found")
@@ -309,11 +406,12 @@ var ErrNoReadyCopy = errors.New("no current ready copy")
 const adminItemsSQL = `
 SELECT a.id, a.name, a.version,
        CASE WHEN a.source_deleted_at IS NULL THEN octet_length(a.bundle::text) ELSE 0 END,
-       COALESCE(octet_length(a.ready->>'code'), 0),
+       COALESCE((SELECT SUM(octet_length(rc.code)) FROM activity_ready_copies rc WHERE rc.activity_id = a.id), 0)::bigint,
        COALESCE(s.bytes, 0), COALESCE(s.n, 0),
-       a.ready IS NOT NULL, a.ready->>'wiring', a.ready->>'esbuild',
+       n.activity_id IS NOT NULL, n.wiring::text, n.esbuild,
        a.contract, a.source_deleted_at IS NOT NULL, a.updated_at
 FROM activities a
+LEFT JOIN activity_ready_copies n ON n.activity_id = a.id AND n.wiring = $1
 LEFT JOIN (
   SELECT activity_id, SUM(size_bytes)::bigint AS bytes, COUNT(*)::int AS n
   FROM activity_assets GROUP BY activity_id
@@ -323,7 +421,7 @@ ORDER BY a.name
 
 // AdminItems lists every game with its sizes and what may be done to it.
 func AdminItems(ctx context.Context, pool *pgxpool.Pool) ([]types.StoreItem, error) {
-	rows, err := pool.Query(ctx, adminItemsSQL)
+	rows, err := pool.Query(ctx, adminItemsSQL, readycopy.Wiring)
 	if err != nil {
 		return nil, fmt.Errorf("list game items: %w", err)
 	}
@@ -349,14 +447,19 @@ func AdminItems(ctx context.Context, pool *pgxpool.Pool) ([]types.StoreItem, err
 }
 
 // storedStale applies readycopy.Stale to the two fields the admin query lifts
-// out of the copy, so the listing never loads the code itself.
+// out of a copy, so the listing never loads the code itself.
 func storedStale(wiring, esbuild *string) bool {
 	if wiring == nil || esbuild == nil {
 		return true
 	}
-	return *wiring != strconv.Itoa(readycopy.Wiring) || *esbuild != readycopy.EsbuildVersion
+	w, err := strconv.Atoi(*wiring)
+	if err != nil {
+		return true
+	}
+	return readycopy.Stale(readycopy.Copy{Wiring: w, Esbuild: *esbuild})
 }
 
+// The freeing needs the NEWEST wiring's copy to exist (see apps' deleteSourceSQL).
 const deleteSourceSQL = `
 WITH old AS (
   SELECT octet_length(bundle::text) AS n FROM activities WHERE id = $1 AND source_deleted_at IS NULL
@@ -364,7 +467,8 @@ WITH old AS (
 UPDATE activities
 SET bundle = jsonb_build_object('manifest', bundle->'manifest', 'files', '{}'::jsonb),
     source_deleted_at = now()
-WHERE id = $1 AND source_deleted_at IS NULL AND ready IS NOT NULL
+WHERE id = $1 AND source_deleted_at IS NULL
+  AND EXISTS (SELECT 1 FROM activity_ready_copies WHERE activity_id = $1 AND wiring = $2)
 RETURNING (SELECT n FROM old) - octet_length(bundle::text)
 `
 
@@ -376,7 +480,9 @@ func DeleteSource(ctx context.Context, pool *pgxpool.Pool, id string) (freed int
 	var deleted bool
 	var wiring, esb *string
 	err = pool.QueryRow(ctx,
-		`SELECT source_deleted_at IS NOT NULL, ready->>'wiring', ready->>'esbuild' FROM activities WHERE id = $1`, id).
+		`SELECT a.source_deleted_at IS NOT NULL, c.wiring::text, c.esbuild
+		 FROM activities a LEFT JOIN activity_ready_copies c ON c.activity_id = a.id AND c.wiring = $2
+		 WHERE a.id = $1`, id, readycopy.Wiring).
 		Scan(&deleted, &wiring, &esb)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, ErrItemNotFound
@@ -390,7 +496,7 @@ func DeleteSource(ctx context.Context, pool *pgxpool.Pool, id string) (freed int
 	if storedStale(wiring, esb) {
 		return 0, ErrNoReadyCopy
 	}
-	err = pool.QueryRow(ctx, deleteSourceSQL, id).Scan(&freed)
+	err = pool.QueryRow(ctx, deleteSourceSQL, id, readycopy.Wiring).Scan(&freed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, nil
 	}
@@ -406,7 +512,7 @@ func DeleteSource(ctx context.Context, pool *pgxpool.Pool, id string) (freed int
 func RemoveWithFreed(ctx context.Context, pool *pgxpool.Pool, storage media.Store, id string) (removed bool, freed int64, err error) {
 	err = pool.QueryRow(ctx, `
 SELECT (CASE WHEN a.source_deleted_at IS NULL THEN octet_length(a.bundle::text) ELSE 0 END)::bigint
-     + COALESCE(octet_length(a.ready->>'code'), 0)
+     + COALESCE((SELECT SUM(octet_length(code)) FROM activity_ready_copies WHERE activity_id = a.id), 0)::bigint
      + COALESCE((SELECT SUM(size_bytes) FROM activity_assets WHERE activity_id = a.id), 0)::bigint
 FROM activities a WHERE a.id = $1`, id).Scan(&freed)
 	if errors.Is(err, pgx.ErrNoRows) {

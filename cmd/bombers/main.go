@@ -465,6 +465,12 @@ func buildAndServe() (*app, error) {
 		return admin.IsAdmin(ctx, pool, id)
 	}
 	appsHandler.SetSourceAccess(sourceAccess)
+	// Which ready-copy wirings a publish builds: those clients in use speak (read
+	// from users), plus the newest. Handed in so neither store reads users.
+	supportedWirings := func(ctx context.Context) ([]int, error) {
+		return users.SupportedWirings(ctx, pool)
+	}
+	appsHandler.SetSupportedWirings(supportedWirings)
 	// THE ENGINE STORE: the code a game runs on, published the way apps are. Its
 	// own table, route family and `engines/` object prefix.
 	enginesHandler := engines.NewHandler(pool, storage)
@@ -482,6 +488,7 @@ func buildAndServe() (*app, error) {
 	roomsHandler := rooms.NewHandler(pool, issuer, notifyHub.SendMany, messagingHandler.MintInvite)
 	activitiesHandler := activities.NewHandler(pool, storage)
 	activitiesHandler.SetSourceAccess(sourceAccess)
+	activitiesHandler.SetSupportedWirings(supportedWirings)
 	// A game's ready copy is built against the type of the engine it requires; the
 	// lookup is handed in so activities never imports engines.
 	engineTypes := func(ctx context.Context, id string) (string, bool, error) {
@@ -533,7 +540,10 @@ func buildAndServe() (*app, error) {
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins: allowedOrigins,
 		AllowedMethods: []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions},
-		AllowedHeaders: []string{"Authorization", "Content-Type"},
+		// Bombers-Client is the header the app states its version and wiring in
+		// (users.ClientHeader); a custom header the preflight does not list makes
+		// the packaged client's every request fail.
+		AllowedHeaders: []string{"Authorization", "Content-Type", users.ClientHeader},
 	}))
 	r.Get("/health", healthHandler(pool, storage))
 	// No password routes. Discord is the only way in, so there is nothing to
@@ -556,6 +566,10 @@ func buildAndServe() (*app, error) {
 
 	r.Group(func(r chi.Router) {
 		r.Use(issuer.RequireAuth)
+		// Which Bombers each person runs (the `Bombers-Client` header), so the
+		// server knows which ready-copy wirings to build. Writes only on a change
+		// or every 12 hours per person; never fails a request.
+		r.Use(users.NewClientRecorder(pool).Middleware)
 		r.Get("/me", usersHandler.Me)
 		// The STUN servers a peer-to-peer transfer should use to find a route. Any
 		// authed caller may ask; it reveals nothing about anyone.
@@ -565,6 +579,7 @@ func buildAndServe() (*app, error) {
 			r.Use(apitokens.RequireScope(apitokens.StoreRead))
 			r.Get("/apps", appsHandler.List)
 			r.With(dl.Transfer).Get("/apps/{id}/bundle", appsHandler.Download)
+			r.With(dl.Transfer).Get("/apps/{id}/ready", appsHandler.Ready)
 			r.With(dl.Transfer).Get("/apps/{id}/assets/*", appsHandler.Asset)
 			r.Get("/engines", enginesHandler.List)
 			r.With(dl.Transfer).Get("/engines/{id}/bundle", enginesHandler.Download)
@@ -574,6 +589,7 @@ func buildAndServe() (*app, error) {
 			r.With(dl.Transfer).Get("/nodes/{id}/assets/*", nodesHandler.Asset)
 			r.Get("/activities", activitiesHandler.List)
 			r.With(dl.Transfer).Get("/activities/{id}/bundle", activitiesHandler.Download)
+			r.With(dl.Transfer).Get("/activities/{id}/ready", activitiesHandler.Ready)
 			r.With(dl.Transfer).Get("/activities/{id}/assets/*", activitiesHandler.Asset)
 			r.Get("/packs", packsHandler.List)
 			r.With(dl.Transfer).Get("/packs/{id}/bundle", packsHandler.Download)
@@ -843,12 +859,18 @@ func buildAndServe() (*app, error) {
 	go func() {
 		rebuildCtx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		built, failed, err := apps.RebuildStale(rebuildCtx, pool, false)
+		wirings, err := supportedWirings(rebuildCtx)
+		if err != nil {
+			// Only the newest wiring then: a rebuild of one is better than none.
+			logx.Warn("ready copies: which wirings are in use: %v", err)
+			wirings = nil
+		}
+		built, failed, err := apps.RebuildStale(rebuildCtx, pool, false, wirings)
 		if err != nil {
 			logx.Warn("ready copies: apps rebuild stopped: %v", err)
 		}
 		logx.Info("ready copies: apps built %d, failed %d", built, failed)
-		built, failed, err = activities.RebuildStale(rebuildCtx, pool, false, engineTypes)
+		built, failed, err = activities.RebuildStale(rebuildCtx, pool, false, wirings, engineTypes)
 		if err != nil {
 			logx.Warn("ready copies: games rebuild stopped: %v", err)
 		}
