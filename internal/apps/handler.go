@@ -19,6 +19,7 @@
 package apps
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -32,10 +33,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/tabuhana/bombers-server/internal/auth"
 	"github.com/tabuhana/bombers-server/internal/httpx"
 	"github.com/tabuhana/bombers-server/internal/logx"
 	"github.com/tabuhana/bombers-server/internal/media"
 	"github.com/tabuhana/bombers-server/internal/readycopy"
+	"github.com/tabuhana/bombers-server/internal/types"
 )
 
 const (
@@ -55,10 +58,51 @@ type Handler struct {
 	// Where an asset's BYTES live. The same object store profile media, a
 	// node's art and a game's art use, through the same narrow interface.
 	storage media.Store
+	// Who may download an app's SOURCE. Injected so this domain never reaches
+	// into the admin domain. nil means nobody (the safe default).
+	sourceAccess func(ctx context.Context, userID string) (bool, error)
 }
 
 func NewHandler(pool *pgxpool.Pool, storage media.Store) *Handler {
 	return &Handler{pool: pool, storage: storage}
+}
+
+// SetSourceAccess installs the decision "may this user download the source?".
+// Left unset (nil), nobody may.
+func (h *Handler) SetSourceAccess(f func(ctx context.Context, userID string) (bool, error)) {
+	h.sourceAccess = f
+}
+
+// bundleFor decides what the caller gets of a stored bundle: the whole thing
+// for someone who may see source, otherwise the same bundle with `files`
+// emptied to `{}`.
+//
+// THE `files` KEY IS ALWAYS PRESENT. The 0.4.0 desktop client's install
+// shape-guard refuses a bundle with no `files` key ("malformed bundle"), and
+// its game install writes bundle.files into its bundle.json. `files: {}` is a
+// shape it already handles (it is what an item looks like after the admin
+// deletes its source), and with a ready copy it takes the copy and compiles
+// nothing.
+//
+// A failing access check means no source: the ready copy is what a normal
+// install needs, so the install is never failed over it. A bundle that cannot
+// be stripped is an error and is never sent raw.
+func (h *Handler) bundleFor(r *http.Request, bundle json.RawMessage) (json.RawMessage, error) {
+	seeSource := false
+	if h.sourceAccess != nil {
+		if uid, ok := auth.UserIDFromContext(r.Context()); ok && uid != "" {
+			allowed, err := h.sourceAccess(r.Context(), uid)
+			if err != nil {
+				logx.Error("apps: source access check: %v", err)
+			} else {
+				seeSource = allowed
+			}
+		}
+	}
+	if seeSource {
+		return bundle, nil
+	}
+	return types.WithoutSource(bundle)
 }
 
 // catalogResponse is the wire shape of one store listing — light manifest
@@ -125,6 +169,15 @@ func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		logx.Error("apps: bundle %s: %v", id, err)
+		httpx.WriteError(w, http.StatusInternalServerError, "failed to read bundle")
+		return
+	}
+
+	// Only an admin gets the source; everyone else gets `"files": {}` (see
+	// bundleFor for why the key stays).
+	bundle, err = h.bundleFor(r, bundle)
+	if err != nil {
+		logx.Error("apps: strip source %s: %v", id, err)
 		httpx.WriteError(w, http.StatusInternalServerError, "failed to read bundle")
 		return
 	}

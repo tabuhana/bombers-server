@@ -20,6 +20,7 @@ import (
 	"github.com/tabuhana/bombers-server/internal/metrics"
 	"github.com/tabuhana/bombers-server/internal/notify"
 	"github.com/tabuhana/bombers-server/internal/rooms"
+	"github.com/tabuhana/bombers-server/internal/startupreports"
 )
 
 // gatedRouter mounts the operator's routes through mountAdmin, the SAME function
@@ -47,7 +48,7 @@ func gatedRouter(t *testing.T, pool *pgxpool.Pool) http.Handler {
 			next.ServeHTTP(w, req.WithContext(ctx))
 		})
 	})
-	mountAdmin(r, pool, adminapi.New(deps), bugreports.NewHandler(pool))
+	mountAdmin(r, pool, adminapi.New(deps), bugreports.NewHandler(pool), startupreports.NewHandler(pool))
 	return r
 }
 
@@ -72,12 +73,18 @@ func TestDBBugReportAdminRoutesAreAdminOnly(t *testing.T) {
 	adminExec(t, pool, `INSERT INTO users (id, username, username_canonical, friend_code, is_admin)
 		VALUES ('alice', 'alice', 'alice', 'fc-a', false), ('root', 'root', 'root', 'fc-r', true)`)
 	adminExec(t, pool, `INSERT INTO bug_reports (id, user_id, app_version, body) VALUES ('r1', 'alice', '0.4.0', 'one'), ('r2', 'alice', '0.4.0', 'two')`)
+	adminExec(t, pool, `INSERT INTO startup_reports (id, user_id, app_version, first_after_update, reveal_ms, detail)
+		VALUES ('s1', 'alice', '0.4.1', false, 1200, '{"rows":[],"skipped":[],"rust":null}')`)
 	r := gatedRouter(t, pool)
 
 	routes := []struct{ method, path string }{
 		{"GET", "/admin/bug-reports"},
+		{"GET", "/admin/bug-reports/r2"},
 		{"DELETE", "/admin/bug-reports/r1"},
 		{"DELETE", "/admin/bug-reports"},
+		{"GET", "/admin/startup-reports"},
+		{"GET", "/admin/startup-reports/s1"},
+		{"DELETE", "/admin/startup-reports"},
 		// An existing admin route, to show the new ones get what it gets.
 		{"GET", "/admin/status"},
 	}
@@ -99,8 +106,9 @@ func TestDBBugReportAdminRoutesAreAdminOnly(t *testing.T) {
 		t.Fatalf("a refused admin route changed the table: %d rows (%v)", n, err)
 	}
 
-	// The admin passes all three.
-	for _, rt := range routes[:3] {
+	// The admin passes every report route. The single report is a real stored one,
+	// so its 200 proves the route is mounted (a 404 could also mean it is not).
+	for _, rt := range routes[:len(routes)-1] {
 		if code, body := gateCall(r, "root", "", rt.method, rt.path); code != 200 {
 			t.Fatalf("admin %s %s: %d %s", rt.method, rt.path, code, body)
 		}

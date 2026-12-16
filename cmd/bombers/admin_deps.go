@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -15,12 +16,15 @@ import (
 	"github.com/tabuhana/bombers-server/internal/engines"
 	"github.com/tabuhana/bombers-server/internal/installs"
 	"github.com/tabuhana/bombers-server/internal/media"
+	"github.com/tabuhana/bombers-server/internal/messaging"
 	"github.com/tabuhana/bombers-server/internal/metrics"
 	"github.com/tabuhana/bombers-server/internal/nodes"
 	"github.com/tabuhana/bombers-server/internal/notify"
 	"github.com/tabuhana/bombers-server/internal/packs"
+	"github.com/tabuhana/bombers-server/internal/releases"
 	"github.com/tabuhana/bombers-server/internal/rooms"
 	"github.com/tabuhana/bombers-server/internal/setup"
+	"github.com/tabuhana/bombers-server/internal/startupreports"
 	"github.com/tabuhana/bombers-server/internal/types"
 )
 
@@ -39,6 +43,14 @@ func buildAdminDeps(
 ) adminapi.Deps {
 	dataDir, _ := setup.DataDir() // "" when unresolvable; adminapi then reports the root
 
+	// The embedded Postgres keeps its files in <dataDir>/pg/data (embeddedpg). An
+	// external database is somewhere this server cannot see, so it gets no folder
+	// and the usage view says "unknown" about whether it shares the disk.
+	dbDir := ""
+	if dataDir != "" && cfg.DBBackend == config.DBEmbedded {
+		dbDir = filepath.Join(dataDir, "pg", "data")
+	}
+
 	// A store's sentinel errors, translated.
 	mapErr := func(err, notFound, noReady error) error {
 		switch {
@@ -56,6 +68,7 @@ func buildAdminDeps(
 		Backend:   cfg.MediaBackend,
 		MediaDir:  cfg.MediaDir,
 		DataDir:   dataDir,
+		DBDir:     dbDir,
 		StartedAt: startedAt,
 		Version:   version,
 		Metrics:   requestMetrics,
@@ -113,6 +126,15 @@ func buildAdminDeps(
 
 		BugReports: func(ctx context.Context) (int, int64, error) {
 			return bugreports.Count(ctx, pool)
+		},
+		StartupReports: func(ctx context.Context) (int, int64, error) {
+			return startupreports.Count(ctx, pool)
+		},
+		Releases: func(ctx context.Context) (int, int64, error) {
+			return releases.Count(ctx, pool)
+		},
+		DMPictures: func(ctx context.Context) (int, int64, error) {
+			return messaging.PictureCount(ctx, pool)
 		},
 	}
 }

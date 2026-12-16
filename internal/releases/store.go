@@ -145,6 +145,21 @@ func SetArtifact(ctx context.Context, pool *pgxpool.Pool, version, artifact, con
 	return nil
 }
 
+// Count is the admin usage view's figure: how many releases have an installer
+// stored and what those installers weigh in object storage. A row whose bytes
+// never arrived (size_bytes = 0, an interrupted publish) has no file, so it is
+// not counted, the same rule Latest uses. Old installers are kept on purpose
+// (republishing one is the rollback), so this only makes them visible.
+func Count(ctx context.Context, pool *pgxpool.Pool) (items int, bytes int64, err error) {
+	err = pool.QueryRow(ctx,
+		`SELECT count(*)::int, COALESCE(sum(size_bytes), 0)::bigint FROM releases WHERE size_bytes > 0`).
+		Scan(&items, &bytes)
+	if err != nil {
+		return 0, 0, fmt.Errorf("count releases: %w", err)
+	}
+	return items, bytes, nil
+}
+
 const selectCols = `version, platform, notes, signature, artifact, content_type, size_bytes, published_at`
 
 func scan(row pgx.Row) (*Record, error) {

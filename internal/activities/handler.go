@@ -12,10 +12,12 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/tabuhana/bombers-server/internal/auth"
 	"github.com/tabuhana/bombers-server/internal/httpx"
 	"github.com/tabuhana/bombers-server/internal/logx"
 	"github.com/tabuhana/bombers-server/internal/media"
 	"github.com/tabuhana/bombers-server/internal/readycopy"
+	"github.com/tabuhana/bombers-server/internal/types"
 )
 
 // The HTTP surface: browse the catalogue, download a game, fetch its assets —
@@ -54,6 +56,46 @@ type Handler struct {
 	// engines); nil means no engine can be looked up, and a game that requires one
 	// then will not build.
 	engineTypes func(ctx context.Context, id string) (string, bool, error)
+	// Who may download a game's SOURCE. Injected so this domain never reaches
+	// into the admin domain. nil means nobody (the safe default).
+	sourceAccess func(ctx context.Context, userID string) (bool, error)
+}
+
+// SetSourceAccess installs the decision "may this user download the source?".
+// Left unset (nil), nobody may.
+func (h *Handler) SetSourceAccess(f func(ctx context.Context, userID string) (bool, error)) {
+	h.sourceAccess = f
+}
+
+// bundleFor decides what the caller gets of a stored bundle: the whole thing
+// for someone who may see source, otherwise the same bundle with `files`
+// emptied to `{}`.
+//
+// THE `files` KEY IS ALWAYS PRESENT. The 0.4.0 desktop client's game install
+// writes bundle.files into its bundle.json, and its app install refuses a
+// bundle with no `files` key ("malformed bundle"). `files: {}` is a shape it
+// already handles (it is what an item looks like after the admin deletes its
+// source), and with a ready copy it takes the copy and compiles nothing.
+//
+// A failing access check means no source: the ready copy is what a normal
+// install needs, so the install is never failed over it. A bundle that cannot
+// be stripped is an error and is never sent raw.
+func (h *Handler) bundleFor(r *http.Request, bundle []byte) ([]byte, error) {
+	seeSource := false
+	if h.sourceAccess != nil {
+		if uid, ok := auth.UserIDFromContext(r.Context()); ok && uid != "" {
+			allowed, err := h.sourceAccess(r.Context(), uid)
+			if err != nil {
+				logx.Error("activities: source access check: %v", err)
+			} else {
+				seeSource = allowed
+			}
+		}
+	}
+	if seeSource {
+		return bundle, nil
+	}
+	return types.WithoutSource(bundle)
 }
 
 func NewHandler(pool *pgxpool.Pool, storage media.Store) *Handler {
@@ -230,6 +272,15 @@ func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Only an admin gets the source; everyone else gets `"files": {}` (see
+	// bundleFor for why the key stays).
+	bundle, err := h.bundleFor(r, rec.Bundle)
+	if err != nil {
+		logx.Error("activities: strip source %s: %v", id, err)
+		httpx.WriteError(w, http.StatusInternalServerError, "failed to read bundle")
+		return
+	}
+
 	assets, err := ListAssets(r.Context(), h.pool, id)
 	if err != nil {
 		logx.Error("activities: list assets: %v", err)
@@ -237,12 +288,13 @@ func (h *Handler) Download(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The bundle is opaque JSON: splice it in rather than re-encoding, so what
-	// the operator published is byte-for-byte what the client compiles.
+	// the operator published is what the client compiles (the source apart,
+	// when it is withheld above).
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	payload, _ := json.Marshal(map[string]any{"assets": assets})
 	_, _ = w.Write([]byte(`{"bundle":`))
-	_, _ = w.Write(rec.Bundle)
+	_, _ = w.Write(bundle)
 	_, _ = w.Write([]byte(`,`))
 	if len(rec.Ready) == 0 {
 		_, _ = w.Write(payload[1:]) // drop the opening brace, keep "assets":[…]}

@@ -15,6 +15,9 @@ type diskInfo struct {
 
 func diskUsage(string) *diskInfo { return nil }
 
+// sameFilesystem cannot be told off Linux, so it never says.
+func sameFilesystem(string, string) *bool { return nil }
+
 func pathExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil

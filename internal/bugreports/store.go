@@ -2,9 +2,11 @@
 // Settings, for the operator to read and delete in the admin console.
 //
 // A report is the text, who sent it (taken from the session), the app version the
-// app says it is, and the server's time. Nothing else is stored: no error lines,
-// no device details, no log. Only an admin can list or delete them; a deleted
-// user takes their reports with them.
+// app says it is, and the server's time. Only when the person chose to attach it,
+// after seeing it, a report also holds the app's crash or freeze log. Nothing else
+// is stored: no device details, nothing the app gathered without being asked.
+// Only an admin can list, read or delete them; a deleted user takes their reports
+// with them.
 package bugreports
 
 import (
@@ -28,6 +30,11 @@ const (
 	// MaxVersionLen bounds the app version string; real ones are "0.4.0" or
 	// "0.4.0-beta.1+build5", so 32 leaves room and keeps the column honest.
 	MaxVersionLen = 32
+	// MaxLogBytes is the longest attached log, counted in BYTES of UTF-8 (a storage
+	// bound on machine text, not a length a person reads). A longer one is refused
+	// and never cut: choosing which lines matter is the app's job, and a server
+	// that silently cut would hand the admin a log that looks whole and is not.
+	MaxLogBytes = 64 << 10
 
 	// HourLimit and DayLimit cap how many reports one person may send. WHY THESE
 	// NUMBERS: this is a server for the owner and his friends, so nobody has a
@@ -54,8 +61,19 @@ type Report struct {
 	Username   string
 	AppVersion string
 	Text       string
-	CreatedAt  time.Time
+	// LogBytes is the size of the attached log in bytes, 0 when there is none.
+	LogBytes  int
+	CreatedAt time.Time
 }
+
+// Full is one report with its log (nil when none was attached).
+type Full struct {
+	Report
+	Log *string
+}
+
+// ErrNotFound is a report id that names nothing.
+var ErrNotFound = errors.New("no such report")
 
 // Created is what a send answers with.
 type Created struct {
@@ -119,7 +137,7 @@ WHERE user_id = $1 AND created_at > clock_timestamp() - make_interval(secs => $3
 // The count lives in the table, so the limit survives a restart.
 func Create(ctx context.Context, db interface {
 	Begin(ctx context.Context) (pgx.Tx, error)
-}, userID, appVersion, text string) (Created, error) {
+}, userID, appVersion, text string, log *string) (Created, error) {
 	tx, err := db.Begin(ctx)
 	if err != nil {
 		return Created{}, fmt.Errorf("begin bug report tx: %w", err)
@@ -159,9 +177,9 @@ func Create(ctx context.Context, db interface {
 	// is read off clock_timestamp.
 	out := Created{ID: ulid.Make().String()}
 	if err := tx.QueryRow(ctx, `
-INSERT INTO bug_reports (id, user_id, app_version, body, created_at)
-VALUES ($1, $2, $3, $4, clock_timestamp())
-RETURNING created_at`, out.ID, userID, appVersion, text).Scan(&out.CreatedAt); err != nil {
+INSERT INTO bug_reports (id, user_id, app_version, body, log, created_at)
+VALUES ($1, $2, $3, $4, $5, clock_timestamp())
+RETURNING created_at`, out.ID, userID, appVersion, text, log).Scan(&out.CreatedAt); err != nil {
 		// A session can outlive its user (the account was deleted while the access
 		// token still verifies): the foreign key refuses the row.
 		var pgErr *pgconn.PgError
@@ -197,7 +215,7 @@ func List(ctx context.Context, db dbExecutor, limit int, before string) (reports
 
 	// One row past the page says whether there is another.
 	rows, err := db.Query(ctx, `
-SELECT b.id, b.user_id, u.username, b.app_version, b.body, b.created_at
+SELECT b.id, b.user_id, u.username, b.app_version, b.body, COALESCE(octet_length(b.log), 0)::int, b.created_at
 FROM bug_reports b
 JOIN users u ON u.id = b.user_id
 WHERE $1::timestamptz IS NULL OR (b.created_at, b.id) < ($1::timestamptz, $2::text)
@@ -210,7 +228,7 @@ LIMIT $3`, cursorAt, cursorID, limit+1)
 	reports = []Report{}
 	for rows.Next() {
 		var r Report
-		if err := rows.Scan(&r.ID, &r.UserID, &r.Username, &r.AppVersion, &r.Text, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.UserID, &r.Username, &r.AppVersion, &r.Text, &r.LogBytes, &r.CreatedAt); err != nil {
 			return nil, "", fmt.Errorf("scan bug report: %w", err)
 		}
 		reports = append(reports, r)
@@ -223,6 +241,23 @@ LIMIT $3`, cursorAt, cursorID, limit+1)
 		next = reports[limit-1].ID
 	}
 	return reports, next, nil
+}
+
+// Get returns one report with its log, or ErrNotFound.
+func Get(ctx context.Context, db dbExecutor, id string) (Full, error) {
+	var f Full
+	err := db.QueryRow(ctx, `
+SELECT b.id, b.user_id, u.username, b.app_version, b.body, COALESCE(octet_length(b.log), 0)::int, b.created_at, b.log
+FROM bug_reports b
+JOIN users u ON u.id = b.user_id
+WHERE b.id = $1`, id).Scan(&f.ID, &f.UserID, &f.Username, &f.AppVersion, &f.Text, &f.LogBytes, &f.CreatedAt, &f.Log)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Full{}, ErrNotFound
+	}
+	if err != nil {
+		return Full{}, fmt.Errorf("get bug report: %w", err)
+	}
+	return f, nil
 }
 
 // Delete removes one report and says how many went (0 when it was not there).
@@ -244,10 +279,10 @@ func DeleteAll(ctx context.Context, db dbExecutor) (int64, error) {
 }
 
 // Count is the admin usage view's figure: how many reports and how many bytes of
-// text they hold.
+// text and attached logs they hold.
 func Count(ctx context.Context, db dbExecutor) (items int, bytes int64, err error) {
 	err = db.QueryRow(ctx,
-		`SELECT count(*)::int, COALESCE(sum(octet_length(body)), 0)::bigint FROM bug_reports`).Scan(&items, &bytes)
+		`SELECT count(*)::int, COALESCE(sum(octet_length(body) + COALESCE(octet_length(log), 0)), 0)::bigint FROM bug_reports`).Scan(&items, &bytes)
 	if err != nil {
 		return 0, 0, fmt.Errorf("count bug reports: %w", err)
 	}

@@ -41,8 +41,93 @@ func body(text, version string) string {
 func judge(raw string) (text, version string, ok bool, rec *httptest.ResponseRecorder) {
 	rec = httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/bug-reports", strings.NewReader(raw))
-	text, version, ok = readSend(rec, req)
+	text, version, _, ok = readSend(rec, req)
 	return
+}
+
+func judgeLog(raw string) (log *string, ok bool, rec *httptest.ResponseRecorder) {
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/bug-reports", strings.NewReader(raw))
+	_, _, log, ok = readSend(rec, req)
+	return
+}
+
+func bodyWithLog(logJSON string) string {
+	return `{"text":"it broke","app_version":"0.4.0","log":` + logJSON + `}`
+}
+
+func quoted(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func TestNoLogIsNoLog(t *testing.T) {
+	for name, raw := range map[string]string{
+		"absent": body("it broke", "0.4.0"),
+		"null":   bodyWithLog(`null`),
+		"empty":  bodyWithLog(`""`),
+	} {
+		log, ok, rec := judgeLog(raw)
+		if !ok || log != nil {
+			t.Errorf("%s: ok=%v log=%v (%d %s)", name, ok, log, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestLogLimitIsInBytes(t *testing.T) {
+	log, ok, rec := judgeLog(bodyWithLog(quoted(strings.Repeat("a", MaxLogBytes))))
+	if !ok || log == nil || len(*log) != MaxLogBytes {
+		t.Fatalf("exactly the limit refused: %d %s", rec.Code, rec.Body.String())
+	}
+	_, ok, rec = judgeLog(bodyWithLog(quoted(strings.Repeat("a", MaxLogBytes+1))))
+	if ok || rec.Code != 400 || errCode(t, rec) != "log_too_long" {
+		t.Fatalf("one over: ok=%v %d %s", ok, rec.Code, rec.Body.String())
+	}
+	var out map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	if out["limit"] != float64(MaxLogBytes) || !strings.Contains(out["message"].(string), "64 KB") {
+		t.Fatalf("the refusal does not name the limit: %v", out)
+	}
+	// Bytes, not runes: 32769 two-byte runes is 65538 bytes.
+	_, ok, rec = judgeLog(bodyWithLog(quoted(strings.Repeat("é", MaxLogBytes/2+1))))
+	if ok || errCode(t, rec) != "log_too_long" {
+		t.Fatalf("multi-byte over the limit: ok=%v %d %s", ok, rec.Code, rec.Body.String())
+	}
+}
+
+func TestLogWithNULIsRefused(t *testing.T) {
+	_, ok, rec := judgeLog(bodyWithLog(`"a\u0000b"`))
+	if ok || rec.Code != 400 || errCode(t, rec) != "invalid_body" {
+		t.Fatalf("NUL in log: ok=%v %d %s", ok, rec.Code, rec.Body.String())
+	}
+}
+
+func TestLogIsKeptAsSent(t *testing.T) {
+	want := "  panic: boom\r\n\tat main.go:1\n\x1b[31mred\x1b[0m\n\n"
+	log, ok, rec := judgeLog(bodyWithLog(quoted(want)))
+	if !ok || log == nil || *log != want {
+		got := "<nil>"
+		if log != nil {
+			got = *log
+		}
+		t.Fatalf("log changed: ok=%v %q (%d %s)", ok, got, rec.Code, rec.Body.String())
+	}
+}
+
+func TestEscapedLogWithinTheBodyCapPasses(t *testing.T) {
+	// 64 KiB of control characters is 6 bytes each once escaped: the body must fit.
+	log := strings.Repeat("\x01", MaxLogBytes)
+	got, ok, rec := judgeLog(bodyWithLog(quoted(log)))
+	if !ok || got == nil || len(*got) != MaxLogBytes {
+		t.Fatalf("escaped log refused: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestOverTheBodyCapIsRefused(t *testing.T) {
+	rec := send(`{"text":"x","app_version":"0.4.0","log":"` + strings.Repeat("a", bodyLimit) + `"}`)
+	if rec.Code != 413 || errCode(t, rec) != "body_too_large" {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
 }
 
 func TestRefusals(t *testing.T) {

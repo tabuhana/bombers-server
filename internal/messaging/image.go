@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -408,4 +409,19 @@ func (h *Handler) discardUnlessStored(ctx context.Context, messageID string) {
 		return
 	}
 	h.removeImage(ctx, messageID)
+}
+
+// PictureCount is the admin usage view's figure: how many picture messages are
+// live and the bytes of their pictures in object storage. Only the SIZE each
+// payload declares is read, never a body or caption. A deleted picture has had
+// its bytes removed, so it is not counted (the same filter the per-person sum
+// in adminapi uses).
+func PictureCount(ctx context.Context, db dbExecutor) (items int, bytes int64, err error) {
+	err = db.QueryRow(ctx,
+		`SELECT count(*)::int, COALESCE(sum((payload->>'size')::bigint), 0)::bigint
+		 FROM messages WHERE kind = 'image' AND deleted_at IS NULL`).Scan(&items, &bytes)
+	if err != nil {
+		return 0, 0, fmt.Errorf("count message pictures: %w", err)
+	}
+	return items, bytes, nil
 }

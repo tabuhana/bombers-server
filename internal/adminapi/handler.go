@@ -69,11 +69,14 @@ var installKind = map[string]string{
 
 // Deps is everything main hands in.
 type Deps struct {
-	Pool      *pgxpool.Pool
-	Storage   Storage
-	Backend   string // "s3" or "fs"
-	MediaDir  string // the fs backend's root; "" otherwise
-	DataDir   string // where the server keeps its files; "" if unknown
+	Pool     *pgxpool.Pool
+	Storage  Storage
+	Backend  string // "s3" or "fs"
+	MediaDir string // the fs backend's root; "" otherwise
+	DataDir  string // where the server keeps its files; "" if unknown
+	// DBDir is the folder the embedded Postgres keeps its data in; "" for an
+	// external database, whose files this server cannot see.
+	DBDir     string
 	StartedAt time.Time
 	Version   string
 	Metrics   *metrics.Metrics
@@ -94,6 +97,14 @@ type Deps struct {
 	// BugReports returns how many bug reports are stored and the bytes of their
 	// text. Optional: absent (or failing) it reads as zeros in the usage view.
 	BugReports func(ctx context.Context) (items int, bytes int64, err error)
+	// StartupReports is the same for the app's startup timing reports.
+	StartupReports func(ctx context.Context) (items int, bytes int64, err error)
+	// Releases returns how many app installers are stored and their bytes (files
+	// in object storage). The old ones are kept on purpose, so this only shows them.
+	Releases func(ctx context.Context) (items int, bytes int64, err error)
+	// DMPictures returns how many live picture messages there are and the bytes
+	// of their pictures (files in object storage).
+	DMPictures func(ctx context.Context) (items int, bytes int64, err error)
 
 	// Now is the clock; nil means time.Now. Tests inject one.
 	Now func() time.Time
@@ -422,13 +433,65 @@ func (h *Handler) Status(w http.ResponseWriter, r *http.Request) {
 
 // ── usage ────────────────────────────────────────────────────────────────────
 
+// kindUsage is one line of the usage view. Bytes is the total, and it is always
+// DatabaseBytes + FileBytes: the two say WHERE those bytes live, because a store
+// item's source and ready copy sit in database columns while only its assets
+// (and releases, DM pictures, profile pictures) are files in object storage. The
+// view compares the file side against the storage total, so the two must not be
+// mixed into one number.
 type kindUsage struct {
-	Kind        string `json:"kind"`
-	Items       int    `json:"items"`
-	Bytes       int64  `json:"bytes"`
-	SourceBytes int64  `json:"source_bytes"`
-	ReadyBytes  int64  `json:"ready_bytes"`
-	AssetBytes  int64  `json:"asset_bytes"`
+	Kind          string `json:"kind"`
+	Items         int    `json:"items"`
+	Bytes         int64  `json:"bytes"`
+	DatabaseBytes int64  `json:"database_bytes"`
+	FileBytes     int64  `json:"file_bytes"`
+	SourceBytes   int64  `json:"source_bytes"`
+	ReadyBytes    int64  `json:"ready_bytes"`
+	AssetBytes    int64  `json:"asset_bytes"`
+}
+
+// addStoreItem folds one store item into its kind: source and ready copy are
+// database columns, assets are files in object storage.
+func (ku *kindUsage) addStoreItem(it types.StoreItem) {
+	ku.Items++
+	ku.SourceBytes += it.SourceBytes
+	ku.ReadyBytes += it.ReadyBytes
+	ku.AssetBytes += it.AssetBytes
+	ku.DatabaseBytes += it.SourceBytes + it.ReadyBytes
+	ku.FileBytes += it.AssetBytes
+	ku.Bytes = ku.DatabaseBytes + ku.FileBytes
+}
+
+// databaseKind is a kind whose bytes are all rows in the database (report text).
+func databaseKind(kind string, items int, bytes int64) kindUsage {
+	return kindUsage{Kind: kind, Items: items, Bytes: bytes, DatabaseBytes: bytes}
+}
+
+// fileKind is a kind whose bytes are all files in object storage.
+func fileKind(kind string, items int, bytes int64) kindUsage {
+	return kindUsage{Kind: kind, Items: items, Bytes: bytes, FileBytes: bytes}
+}
+
+// unaccountedBytes is the storage total minus every file the kinds claim.
+//
+// Why it exists: zero means every file in storage belongs to something the
+// server knows about. Above zero means leftovers nobody reads (an interrupted
+// publish, say), which are shown rather than hidden. It may be negative, and is
+// reported as it is: that means rows claim files that are not in storage.
+// Null when the storage total is unknown.
+//
+// The storage total is cached for a minute (storageCacheTTL) while the kinds
+// are read live, so right after an upload or a delete the figure can be off by
+// that change for up to a minute.
+func unaccountedBytes(used *int64, kinds []kindUsage) any {
+	if used == nil {
+		return nil
+	}
+	left := *used
+	for _, k := range kinds {
+		left -= k.FileBytes
+	}
+	return left
 }
 
 // Usage → GET /admin/usage
@@ -436,8 +499,24 @@ func (h *Handler) Usage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	var disk any
-	if d := diskUsage(h.diskPath()); d != nil {
+	diskPath := h.diskPath()
+	if d := diskUsage(diskPath); d != nil {
 		disk = d
+	}
+
+	// WHERE THE DATABASE AND THE FILES LIVE: on the real server both the embedded
+	// Postgres and the media folder sit on the same disk the `disk` figure
+	// describes. `shares_disk` says so, so the usage view can show them as parts of
+	// that one disk and not as separate stores with a ceiling of their own. It is
+	// true when the folder is on the same filesystem, false when on another, and
+	// null when this server cannot tell (an object store, an external Postgres, a
+	// folder it cannot read, or not Linux).
+	var dbShares, storageShares *bool
+	if h.d.DBDir != "" {
+		dbShares = sameFilesystem(h.d.DBDir, diskPath)
+	}
+	if h.d.Backend == "fs" && h.d.MediaDir != "" {
+		storageShares = sameFilesystem(h.d.MediaDir, diskPath)
 	}
 
 	dbUsed := any(nil)
@@ -451,8 +530,10 @@ func (h *Handler) Usage(w http.ResponseWriter, r *http.Request) {
 		storageUsed = *n
 	}
 	// A filesystem backend lives on a disk with a known size; an object store's
-	// capacity is not something this server can see.
-	if h.d.Backend == "fs" && h.d.MediaDir != "" {
+	// capacity is not something this server can see. When the files share the
+	// `disk` figure's filesystem their "total" would only be that disk's size
+	// again, which reads like a ceiling of their own, so it is left null then.
+	if h.d.Backend == "fs" && h.d.MediaDir != "" && (storageShares == nil || !*storageShares) {
 		if d := diskUsage(h.d.MediaDir); d != nil {
 			storageTotal = d.TotalBytes
 		}
@@ -477,12 +558,14 @@ func (h *Handler) Usage(w http.ResponseWriter, r *http.Request) {
 		if ku == nil {
 			continue
 		}
-		ku.Items++
-		ku.SourceBytes += it.SourceBytes
-		ku.ReadyBytes += it.ReadyBytes
-		ku.AssetBytes += it.AssetBytes
-		ku.Bytes += it.SourceBytes + it.ReadyBytes + it.AssetBytes
+		ku.addStoreItem(it)
 	}
+
+	// filesKnown stays true only while every kind's file bytes were really read.
+	// A count that failed reads as zero on its own line, but then the files it
+	// owns would land in unaccounted_bytes and read as leftovers; so one failed
+	// file count makes unaccounted null ("cannot say"), never a wrong number.
+	filesKnown := true
 
 	// Profile pictures: how many people have any, and what they weigh.
 	var people int
@@ -491,27 +574,69 @@ func (h *Handler) Usage(w http.ResponseWriter, r *http.Request) {
 		`SELECT COUNT(DISTINCT user_id)::int, COALESCE(SUM(size_bytes), 0)::bigint FROM user_media`).
 		Scan(&people, &mediaBytes); err != nil {
 		logx.Warn("adminapi: profile media usage: %v", err)
+		people, mediaBytes, filesKnown = 0, 0, false
 	}
-	kinds = append(kinds, kindUsage{Kind: "profiles", Items: people, Bytes: mediaBytes})
+	// Profile pictures are files in object storage.
+	kinds = append(kinds, fileKind("profiles", people, mediaBytes))
 
-	// Bug reports: how many are waiting to be read, and what their text weighs.
-	// Always listed, after profiles; zeros when the count is unavailable.
-	reports := kindUsage{Kind: "bug_reports"}
-	if h.d.BugReports != nil {
-		if n, b, err := h.d.BugReports(ctx); err != nil {
-			logx.Warn("adminapi: bug report usage: %v", err)
-		} else {
-			reports.Items, reports.Bytes = n, b
-		}
+	// Installers and DM pictures are files in storage that no store item owns;
+	// listing them is what lets the storage total be accounted for. Zeros when
+	// the count is unavailable, like the report kinds.
+	for _, fk := range []struct {
+		kind  string
+		count func(ctx context.Context) (int, int64, error)
+	}{{"releases", h.d.Releases}, {"dm_pictures", h.d.DMPictures}} {
+		ku, known := h.countedKind(ctx, fk.kind, fk.count, fileKind)
+		kinds = append(kinds, ku)
+		filesKnown = filesKnown && known
 	}
+
+	// Bug reports: how many are waiting to be read, and what their text weighs
+	// (text in rows, so database bytes). Zeros when the count is unavailable.
+	reports, _ := h.countedKind(ctx, "bug_reports", h.d.BugReports, databaseKind)
 	kinds = append(kinds, reports)
+
+	// Startup reports: the app's launch timings, listed after bug reports.
+	startup, _ := h.countedKind(ctx, "startup_reports", h.d.StartupReports, databaseKind)
+	kinds = append(kinds, startup)
+
+	var usedPtr *int64
+	if n, ok := storageUsed.(int64); ok && filesKnown {
+		usedPtr = &n
+	}
 
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"disk":     disk,
-		"database": map[string]any{"used_bytes": dbUsed, "total_bytes": nil},
-		"storage":  map[string]any{"used_bytes": storageUsed, "total_bytes": storageTotal},
-		"kinds":    kinds,
+		"database": map[string]any{"used_bytes": dbUsed, "total_bytes": nil, "shares_disk": dbShares},
+		"storage": map[string]any{
+			"used_bytes":        storageUsed,
+			"total_bytes":       storageTotal,
+			"shares_disk":       storageShares,
+			"unaccounted_bytes": unaccountedBytes(usedPtr, kinds),
+		},
+		"kinds": kinds,
 	})
+}
+
+// countedKind reads one optional count func into a kind line. A missing or
+// failing func reads as zeros (and a warning), never an error for the page;
+// known says whether the figure was really read, so the caller can refuse to
+// account the storage total against a zero that is not one.
+func (h *Handler) countedKind(
+	ctx context.Context,
+	kind string,
+	count func(ctx context.Context) (int, int64, error),
+	build func(kind string, items int, bytes int64) kindUsage,
+) (ku kindUsage, known bool) {
+	if count == nil {
+		return build(kind, 0, 0), false
+	}
+	n, b, err := count(ctx)
+	if err != nil {
+		logx.Warn("adminapi: %s usage: %v", kind, err)
+		return build(kind, 0, 0), false
+	}
+	return build(kind, n, b), true
 }
 
 // diskPath is the filesystem the disk figure describes: the server's data

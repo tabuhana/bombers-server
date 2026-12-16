@@ -467,3 +467,79 @@ func TestDBCountReturnsItemsAndBytes(t *testing.T) {
 		t.Fatalf("got %d items, %d bytes, %v; want 2 and 16", items, size, err)
 	}
 }
+
+func TestDBReportWithALogRoundTrips(t *testing.T) {
+	pool := dbtest.New(t)
+	addUser(t, pool, "u1", false)
+	addUser(t, pool, "root", true)
+	r := router(pool)
+
+	logText := "  crash at 12:00\r\n\tframe 1\nframe 2\x1b[0m\n"
+	b, _ := json.Marshal(map[string]string{"text": "it froze", "app_version": "0.4.0", "log": logText})
+	rec := call(r, "u1", "POST", "/bug-reports", string(b))
+	if rec.Code != 201 {
+		t.Fatalf("send: %d %s", rec.Code, rec.Body.String())
+	}
+	withLog, _ := jsonBody(t, rec)["id"].(string)
+	rec = call(r, "u1", "POST", "/bug-reports", `{"text":"no log","app_version":"0.4.0"}`)
+	if rec.Code != 201 {
+		t.Fatalf("send: %d %s", rec.Code, rec.Body.String())
+	}
+	without, _ := jsonBody(t, rec)["id"].(string)
+
+	// The list carries the size and never the text.
+	rec = call(r, "root", "GET", "/admin/bug-reports", "")
+	if rec.Code != 200 {
+		t.Fatalf("list: %d %s", rec.Code, rec.Body.String())
+	}
+	for _, raw := range jsonBody(t, rec)["reports"].([]any) {
+		row := raw.(map[string]any)
+		if _, has := row["log"]; has {
+			t.Fatalf("the list carries the log: %v", row)
+		}
+		want := float64(0)
+		if row["id"] == withLog {
+			want = float64(len(logText))
+		}
+		if row["log_bytes"] != want {
+			t.Fatalf("log_bytes of %v = %v, want %v", row["id"], row["log_bytes"], want)
+		}
+	}
+
+	// One report returns the exact text.
+	rec = call(r, "root", "GET", "/admin/bug-reports/"+withLog, "")
+	if rec.Code != 200 {
+		t.Fatalf("get: %d %s", rec.Code, rec.Body.String())
+	}
+	one := jsonBody(t, rec)
+	if one["log"] != logText || one["log_bytes"] != float64(len(logText)) || one["text"] != "it froze" {
+		t.Fatalf("get one: %v", one)
+	}
+
+	// One without a log has size 0 and a null log.
+	rec = call(r, "root", "GET", "/admin/bug-reports/"+without, "")
+	one = jsonBody(t, rec)
+	if rec.Code != 200 || one["log_bytes"] != float64(0) {
+		t.Fatalf("get without: %d %v", rec.Code, one)
+	}
+	if v, has := one["log"]; !has || v != nil {
+		t.Fatalf("log should be null: %v", one)
+	}
+
+	// Unknown and malformed ids are 404.
+	for _, id := range []string{"nosuchreport", "a%20b"} {
+		rec = call(r, "root", "GET", "/admin/bug-reports/"+id, "")
+		if rec.Code != 404 || jsonBody(t, rec)["error"] != "not_found" {
+			t.Fatalf("%s: %d %s", id, rec.Code, rec.Body.String())
+		}
+	}
+
+	// The usage figure counts the log too.
+	items, size, err := Count(context.Background(), pool)
+	if err != nil || items != 2 {
+		t.Fatalf("count: %d %v", items, err)
+	}
+	if want := int64(len("it froze") + len(logText) + len("no log")); size != want {
+		t.Fatalf("bytes = %d, want %d", size, want)
+	}
+}

@@ -57,6 +57,7 @@ import (
 	"github.com/tabuhana/bombers-server/internal/rooms"
 	"github.com/tabuhana/bombers-server/internal/settings"
 	"github.com/tabuhana/bombers-server/internal/setup"
+	"github.com/tabuhana/bombers-server/internal/startupreports"
 	"github.com/tabuhana/bombers-server/internal/store"
 	"github.com/tabuhana/bombers-server/internal/svc"
 	"github.com/tabuhana/bombers-server/internal/transfers"
@@ -458,6 +459,12 @@ func buildAndServe() (*app, error) {
 	// may exist in both and mean two different things, and two object-key
 	// prefixes, so their art cannot collide either.
 	appsHandler := apps.NewHandler(pool, storage)
+	// Only an admin (only admins publish) downloads an app's or a game's SOURCE;
+	// everyone else gets the ready copy and `"files": {}`.
+	sourceAccess := func(ctx context.Context, id string) (bool, error) {
+		return admin.IsAdmin(ctx, pool, id)
+	}
+	appsHandler.SetSourceAccess(sourceAccess)
 	// THE ENGINE STORE: the code a game runs on, published the way apps are. Its
 	// own table, route family and `engines/` object prefix.
 	enginesHandler := engines.NewHandler(pool, storage)
@@ -474,6 +481,7 @@ func buildAndServe() (*app, error) {
 	// (the same seam the fan-out is) and voids the invite if it fails.
 	roomsHandler := rooms.NewHandler(pool, issuer, notifyHub.SendMany, messagingHandler.MintInvite)
 	activitiesHandler := activities.NewHandler(pool, storage)
+	activitiesHandler.SetSourceAccess(sourceAccess)
 	// A game's ready copy is built against the type of the engine it requires; the
 	// lookup is handed in so activities never imports engines.
 	engineTypes := func(ctx context.Context, id string) (string, bool, error) {
@@ -518,6 +526,7 @@ func buildAndServe() (*app, error) {
 	r.Use(dl.Middleware)
 	installsHandler := installs.NewHandler(pool)
 	bugReportsHandler := bugreports.NewHandler(pool)
+	startupReportsHandler := startupreports.NewHandler(pool)
 	startedAt := time.Now()
 	allowedOrigins := corsOrigins(cfg.CorsAllowedOrigin)
 	logx.Info("allowing browser origins: %s", strings.Join(allowedOrigins, ", "))
@@ -656,19 +665,21 @@ func buildAndServe() (*app, error) {
 			r.Put("/me/installs/{device}/{kind}/{id}", installsHandler.PutItem)
 			r.Delete("/me/installs/{device}/{kind}/{id}", installsHandler.DeleteItem)
 		})
-		// Sending a bug report from Settings. Any signed-in person, SESSION only: a
-		// token is a script or an agent and has no business filing reports as a
-		// person (and no scope exists for it, like token management).
+		// Sending a bug report from Settings, and the app's startup timings once per
+		// launch. Any signed-in person, SESSION only: a token is a script or an agent
+		// and has no business filing reports as a person (and no scope exists for
+		// either, like token management).
 		r.Group(func(r chi.Router) {
 			r.Use(apitokens.SessionOnly)
 			r.Post("/bug-reports", bugReportsHandler.Create)
+			r.Post("/startup-reports", startupReportsHandler.Create)
 		})
 		// THE OPERATOR'S DATA VIEW: status, usage, users and the items in every
 		// store. Session only (a token must never reach the operator's view), then
 		// admin. Everything it needs from other domains is handed in as funcs.
 		mountAdmin(r, pool,
 			adminapi.New(buildAdminDeps(pool, storage, cfg, notifyHub, roomsHandler, requestMetrics, startedAt)),
-			bugReportsHandler)
+			bugReportsHandler, startupReportsHandler)
 		r.Put("/me/profile", profilesHandler.UpdateMine)
 		// Your status AND your heartbeat, in one write: two calls that must
 		// agree are two calls that can disagree.
