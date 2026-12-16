@@ -114,6 +114,45 @@ func up(ctx context.Context, connString, dir string) error {
 	return nil
 }
 
+// Applied lists the migration versions the database holds as applied, ascending.
+// goose never rewrites a row: a rollback adds an `is_applied = false` row for the
+// version, so the NEWEST row per version decides, and version 0 (goose's own
+// bookkeeping row) is not a migration. Used by `bombers update` to see whether the
+// database and a checkout's migration files agree. It reads and changes nothing,
+// and an error (no table yet, unreachable) is the caller's to treat as "unknown".
+func Applied(ctx context.Context, connString string) ([]int64, error) {
+	db, err := sql.Open("pgx", connString)
+	if err != nil {
+		return nil, fmt.Errorf("open database: %w", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	rows, err := db.QueryContext(ctx, `
+		SELECT version_id FROM (
+			SELECT DISTINCT ON (version_id) version_id, is_applied
+			FROM goose_db_version
+			ORDER BY version_id, id DESC
+		) latest
+		WHERE is_applied AND version_id > 0
+		ORDER BY version_id`)
+	if err != nil {
+		return nil, fmt.Errorf("read applied migrations: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []int64
+	for rows.Next() {
+		var v int64
+		if err := rows.Scan(&v); err != nil {
+			return nil, fmt.Errorf("read applied migrations: %w", err)
+		}
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read applied migrations: %w", err)
+	}
+	return out, nil
+}
+
 // Version reports the schema version currently recorded in the database. Used by
 // `bombers update` to state plainly where the schema ended up.
 func Version(ctx context.Context, connString string) (int64, error) {

@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -37,34 +39,34 @@ import (
 // Neither part serves and neither opens the admin console. You start the server
 // yourself afterwards.
 
-// dbTestPackages is EVERY package that has a *_db_test.go file, and the ONE place
-// that list lives. `bombers update` runs `go test` over exactly these. A new
-// package that gets a *_db_test.go file MUST be added here, or its database tests
-// never gate an update; TestEveryDatabaseTestPackageIsListed fails if it is not.
+// There is NO hand-kept list of database-test packages, and none may come back.
+// The update is always run by the OLD installed binary, so a list compiled into it
+// predates whatever the new code added: a new package's database tests were never
+// run, and the update still said "ready". The packages are DISCOVERED from the
+// checkout being tested (discoverDBPackages), so a new package runs on its very
+// first deploy. Only a change to the discovery logic itself takes effect one
+// update late, because the old binary is what runs it.
+//
 // Database tests are named TestDB<...>: the update runs only those (-run ^TestDB),
 // since the ordinary tests are the developer's to run.
-var dbTestPackages = []string{
-	"./cmd/bombers",
-	"./internal/activities",
-	"./internal/apps",
-	"./internal/bugreports",
-	"./internal/engines",
-	"./internal/installs",
-	"./internal/migrate",
-	"./internal/packs",
-	"./internal/users",
-}
+
+// modulePrefix is trimmed off an import path for the report, so a line reads
+// `internal/bugreports` and not the whole module path.
+const modulePrefix = "github.com/tabuhana/bombers-server/"
+
+func shortPkg(importPath string) string { return strings.TrimPrefix(importPath, modulePrefix) }
 
 func runUpdate(args []string) {
 	loadEnvAndConfig()
 	logx.Init()
 
-	if len(args) > 0 {
-		if args[0] == "apply" && len(args) == 1 {
-			runUpdateApply()
-			return
-		}
-		logx.Fatal("update: unknown argument %q — use `bombers update` or `bombers update apply`", strings.Join(args, " "))
+	parsed, perr := parseUpdateArgs(args)
+	if perr != nil {
+		logx.Fatal("update: %v", perr)
+	}
+	if parsed.Apply {
+		runUpdateApply()
+		return
 	}
 
 	rec, rerr := loadInstallRecord()
@@ -93,22 +95,56 @@ func runUpdate(args []string) {
 		logx.Fatal("update: %v", err)
 	}
 
-	tests, terr := runDatabaseTests(rec.Source)
-	if terr != nil {
-		_ = os.Remove(staged)
+	// The tests run only when this update changes the database (or on `--test`).
+	// A skip is not a failure; the fail-on-skip rule applies only to a run.
+	// "Changes the database" is a migration that differs, or code changed in a
+	// package that HAS database tests, since the installed version.
+	dbPkgs, derr := discoverDBPackages(rec.Source)
+	run, reasons := decideDBTests(gatherDBEvidence(rec.Source, parsed.Test, dbPkgs, derr))
+	var tests dbTestReport
+	skipped := ""
+	if run {
 		fmt.Println()
-		fmt.Println("The update stopped: " + terr.Error())
-		fmt.Println("Nothing was changed. The running server is untouched, and so is the installed binary.")
-		os.Exit(1)
+		fmt.Println("Running the database tests, because:")
+		for _, r := range reasons {
+			fmt.Println("  - " + r)
+		}
+		var terr error
+		if derr != nil {
+			terr = fmt.Errorf("the database tests could not run: %w", derr)
+		} else {
+			tests, terr = runDatabaseTests(rec.Source, dbPkgs)
+		}
+		if terr != nil {
+			_ = os.Remove(staged)
+			fmt.Println()
+			fmt.Println("The update stopped: " + terr.Error())
+			fmt.Println("Nothing was changed. The running server is untouched, and so is the installed binary.")
+			os.Exit(1)
+		}
+	} else {
+		skipped = skippedNoChange
 	}
 
-	st := stageRecord{Commit: gitHead(rec.Source), At: time.Now().UTC(), Tests: tests}
+	st := stageRecord{Commit: gitHead(rec.Source), At: time.Now().UTC(), Tests: tests.Total, Packages: tests.Packages, SkippedReason: skipped}
 	if err := saveStageRecord(staged, st); err != nil {
 		_ = os.Remove(staged)
 		logx.Fatal("update: %v", err)
 	}
 	fmt.Println()
-	fmt.Printf("Update ready: built, and %d database tests passed.\n", tests)
+	if run {
+		fmt.Println("Database tests, by package:")
+		for _, name := range sortedPkgNames(tests.Packages) {
+			fmt.Printf("  %-28s %d passed\n", name, tests.Packages[name])
+		}
+		fmt.Println()
+		fmt.Printf("Update ready: built, and %d database tests passed.\n", tests.Total)
+	} else {
+		fmt.Println("No database change and no change to code with database tests since the installed version: database tests skipped. Run `bombers update --test` to run them anyway.")
+		fmt.Println()
+		fmt.Println("Update ready: built (database tests skipped).")
+	}
+	fmt.Println("Note: skipping the database tests when nothing changed is new. It takes effect from the update AFTER the one that installs it, because the old installed binary runs each update.")
 	// One line, as root, with `;` between the three steps and not `&&`: a failed
 	// apply leaves the old binary and the old schema (each migration rolls back,
 	// the swap never happens), so starting again is always safe, and `&&` would
@@ -160,6 +196,17 @@ func runUpdateApply() {
 	if err := migrateFromCheckout(filepath.Join(rec.Source, migrationsDir)); err != nil {
 		logx.Fatal("update apply: %v\n  The installed binary was NOT replaced; the staged build is kept. Fix the cause and run `bombers update apply` again.", err)
 	}
+	// Only now, after the migration SUCCEEDED, is this the installed version: record
+	// the commit (the one the tests were run for) and what the migration files said,
+	// so the next `bombers update` can tell a change from none. Written even when
+	// there was nothing to migrate, so the record exists from here on. A failed
+	// write is not fatal, since a missing record only makes the next update run the
+	// tests.
+	if fp, ferr := fingerprintDir(filepath.Join(rec.Source, migrationsDir)); ferr != nil {
+		logx.Warn("update apply: could not fingerprint the migrations (the next update will run the database tests): %v", ferr)
+	} else if serr := saveInstalled(installedRecord{Commit: st.Commit, Migrations: fp}); serr != nil {
+		logx.Warn("update apply: could not save the installed record (the next update will run the database tests): %v", serr)
+	}
 	if err := installStaged(staged, rec.Binary); err != nil {
 		logx.Fatal("update apply: migrated, but replacing the binary failed: %v\n  The staged build is kept; run `bombers update apply` again (the migration is idempotent).", err)
 	}
@@ -206,6 +253,13 @@ type stageRecord struct {
 	Commit string    `json:"commit"`
 	At     time.Time `json:"at"`
 	Tests  int       `json:"tests"`
+	// Packages is how many database tests passed in each package (short import
+	// path), so the record says WHAT was proved and not only how many. Absent in a
+	// record written by an older binary.
+	Packages map[string]int `json:"packages,omitempty"`
+	// SkippedReason is why no database test ran ("no database change"), empty
+	// when they did. Tests is 0 then, and that is not a failure.
+	SkippedReason string `json:"skipped_reason,omitempty"`
 }
 
 func stageRecordPath(staged string) string { return staged + ".json" }
@@ -263,16 +317,137 @@ func shortHash(h string) string {
 
 // ── the database tests ──────────────────────────────────────────────────────
 
-// countingWriter passes output through and counts the database tests that
-// passed and skipped, from `go test -v`'s top-level result lines.
+// ── discovering what should run ─────────────────────────────────────────────
+
+// goListFormat prints one line per package: import path, directory, the in-package
+// test files and the external (_test package) test files. The directory sits in
+// the middle on purpose: the parser reads the two file lists from the END, so a
+// directory that happened to hold a `|` could not shift them.
+const goListFormat = `{{.ImportPath}}|{{.Dir}}|{{join .TestGoFiles ","}}|{{join .XTestGoFiles ","}}`
+
+// discoverDBPackages is the import paths of every package in the checkout that has
+// a *_db_test.go file. It reads the CHECKOUT, never this binary: see the note
+// above on why no list is compiled in.
+func discoverDBPackages(source string) ([]dbPkg, error) {
+	cmd := exec.Command("go", "list", "-f", goListFormat, "./...")
+	cmd.Dir = source
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("listing the packages (go list ./...): %v\n%s", err, strings.TrimSpace(stderr.String()))
+	}
+	return parseDBPackages(string(out))
+}
+
+// dbPkg is a package that has database tests: its import path, and its absolute
+// directory (which the code-change check turns into a path inside the checkout).
+type dbPkg struct {
+	ImportPath string
+	Dir        string
+}
+
+func importPaths(pkgs []dbPkg) []string {
+	out := make([]string, len(pkgs))
+	for i, p := range pkgs {
+		out[i] = p.ImportPath
+	}
+	return out
+}
+
+// parseDBPackages keeps the packages whose in-package or external test files
+// include one ending `_db_test.go`, sorted by import path.
+func parseDBPackages(out string) ([]dbPkg, error) {
+	var pkgs []dbPkg
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "|")
+		if len(parts) < 4 {
+			return nil, fmt.Errorf("unreadable line from go list: %q", line)
+		}
+		files := strings.Split(parts[len(parts)-2], ",")
+		files = append(files, strings.Split(parts[len(parts)-1], ",")...)
+		for _, f := range files {
+			if strings.HasSuffix(f, "_db_test.go") {
+				// The directory is everything between the import path and the two
+				// file lists, so a `|` inside it is kept.
+				pkgs = append(pkgs, dbPkg{ImportPath: parts[0], Dir: strings.Join(parts[1:len(parts)-2], "|")})
+				break
+			}
+		}
+	}
+	sort.Slice(pkgs, func(i, j int) bool { return pkgs[i].ImportPath < pkgs[j].ImportPath })
+	return pkgs, nil
+}
+
+// listDBTests asks go which TestDB tests each package holds, WITHOUT running them:
+// that is what SHOULD run, so a run that does less can be told apart from one that
+// did everything. The database URL is in the environment because a package's
+// TestMain, if it has one, runs before -list prints.
+func listDBTests(source string, pkgs []string, env []string) (map[string][]string, error) {
+	args := append([]string{"test", "-count=1", "-list", "^TestDB"}, pkgs...)
+	cmd := exec.Command("go", args...)
+	cmd.Dir = source
+	cmd.Env = env
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("listing the database tests (go test -list): %v\n%s\n%s", err, strings.TrimSpace(string(out)), strings.TrimSpace(stderr.String()))
+	}
+	return parseTestList(string(out))
+}
+
+// parseTestList reads `go test -list` output: each package prints its test names,
+// one per line, and then an `ok <import path> <time>` line. Names are attributed
+// to the package whose `ok` line ends the block. Only TestDB names are kept (the
+// benchmarks and examples -list also prints are not ours), and a FAIL line, which
+// is a package that did not build, is an error.
+func parseTestList(out string) (map[string][]string, error) {
+	res := map[string][]string{}
+	var pending []string
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		switch {
+		case f[0] == "ok" && len(f) >= 2:
+			res[f[1]] = pending
+			pending = nil
+		case f[0] == "FAIL":
+			return nil, fmt.Errorf("go test -list failed: %s", strings.TrimSpace(line))
+		case len(f) == 1 && strings.HasPrefix(f[0], "TestDB"):
+			pending = append(pending, f[0])
+		}
+	}
+	return res, nil
+}
+
+// ── proving it ran ──────────────────────────────────────────────────────────
+
+// pkgResult is the top-level TestDB results of one package.
+type pkgResult struct {
+	Passed  []string
+	Skipped []string
+	Failed  []string
+}
+
+// countingWriter passes `go test -v` output through and collects the top-level
+// TestDB results PER PACKAGE. A package's block of test lines is ended by its
+// `ok`/`FAIL`/`?` line, so the run uses `-p 1`: with packages in parallel their
+// lines would mix and a result could not be pinned to a package. A subtest line is
+// indented (`    --- PASS: TestDBX/sub`), so it never matches the unindented
+// prefix and is not counted as a test of its own.
 type countingWriter struct {
 	out     io.Writer
 	mu      sync.Mutex
 	partial []byte
-	passed  int
-	skipped int
-	// skippedNames are the tests that skipped, for the refusal message.
-	skippedNames []string
+	pending pkgResult
+	byPkg   map[string]*pkgResult
 }
 
 func (c *countingWriter) Write(p []byte) (int, error) {
@@ -287,33 +462,140 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 		}
 		line := strings.TrimRight(string(c.partial[:i]), "\r")
 		c.partial = c.partial[i+1:]
-		switch {
-		case strings.HasPrefix(line, "--- PASS: TestDB"):
-			c.passed++
-		case strings.HasPrefix(line, "--- SKIP: TestDB"):
-			c.skipped++
-			name := strings.TrimPrefix(line, "--- SKIP: ")
-			if sp := strings.IndexByte(name, ' '); sp > 0 {
-				name = name[:sp]
-			}
-			c.skippedNames = append(c.skippedNames, name)
-		}
+		c.line(line)
 	}
 	return n, err
 }
 
+// line files one output line. The caller holds the lock (or is a test).
+func (c *countingWriter) line(line string) {
+	if c.byPkg == nil {
+		c.byPkg = map[string]*pkgResult{}
+	}
+	switch {
+	case strings.HasPrefix(line, "--- PASS: TestDB"):
+		c.pending.Passed = append(c.pending.Passed, resultName(line))
+	case strings.HasPrefix(line, "--- SKIP: TestDB"):
+		c.pending.Skipped = append(c.pending.Skipped, resultName(line))
+	case strings.HasPrefix(line, "--- FAIL: TestDB"):
+		c.pending.Failed = append(c.pending.Failed, resultName(line))
+	default:
+		// `ok  \t<pkg>\t1.2s`, `FAIL\t<pkg>\t1.2s` (a bare `FAIL` has one field and
+		// is not the end) and `?   \t<pkg>\t[no test files]`.
+		f := strings.Fields(line)
+		if len(f) >= 2 && (f[0] == "ok" || f[0] == "FAIL" || f[0] == "?") {
+			done := c.pending
+			c.byPkg[f[1]] = &done
+			c.pending = pkgResult{}
+		}
+	}
+}
+
+// resultName is the test name out of `--- PASS: TestDBX (0.12s)`.
+func resultName(line string) string {
+	i := strings.Index(line, ": ")
+	name := line[i+2:]
+	if sp := strings.IndexByte(name, ' '); sp > 0 {
+		name = name[:sp]
+	}
+	return name
+}
+
+// results is a copy of what has been collected, by import path.
+func (c *countingWriter) results() map[string]pkgResult {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make(map[string]pkgResult, len(c.byPkg))
+	for k, v := range c.byPkg {
+		out[k] = *v
+	}
+	return out
+}
+
+// checkExpected is the whole gate: EVERY expected test of EVERY package must have
+// passed. It names each one that did not, by package, and says why (missing,
+// skipped or failed). A package that has a *_db_test.go file but lists no TestDB
+// test is also named, since its tests would never run.
+func checkExpected(pkgs []string, expected map[string][]string, got map[string]pkgResult) error {
+	var problems []string
+	for _, pkg := range pkgs {
+		want := expected[pkg]
+		if len(want) == 0 {
+			problems = append(problems, shortPkg(pkg)+": has a *_db_test.go file but no TestDB test, so none of it runs")
+			continue
+		}
+		res := got[pkg]
+		passed, skipped, failed := toSet(res.Passed), toSet(res.Skipped), toSet(res.Failed)
+		var bad []string
+		for _, name := range want {
+			switch {
+			case passed[name]:
+			case failed[name]:
+				bad = append(bad, name+" (failed)")
+			case skipped[name]:
+				bad = append(bad, name+" (skipped)")
+			default:
+				bad = append(bad, name+" (missing)")
+			}
+		}
+		if len(bad) > 0 {
+			problems = append(problems, shortPkg(pkg)+": "+strings.Join(bad, ", "))
+		}
+	}
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+func toSet(names []string) map[string]bool {
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return m
+}
+
+func sortedPkgNames(m map[string]int) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// dbTestReport is what a passing run proved: how many tests passed in each
+// package (short import path) and in all.
+type dbTestReport struct {
+	Total    int
+	Packages map[string]int
+}
+
 // runDatabaseTests brings a database up, sweeps leftovers, runs the database
 // tests in the source checkout, sweeps again (always) and puts the database back
-// the way it found it. It returns how many tests passed.
+// the way it found it. It returns how many tests passed, per package.
+//
+// The packages come from the checkout (discoverDBPackages), the tests that SHOULD
+// run from `go test -list`, and the update passes only when every one of those
+// passed: a missing, skipped or failed test is named, by package. With the test
+// database configured nothing may skip: a skip means the run did not test what it
+// claims to.
 //
 // When the server's embedded Postgres is already running, that one is used and
 // nothing is started or stopped: its `bombers` user is the cluster's bootstrap
 // superuser, so it can create and drop the throwaway test databases, and they
 // never touch the live one.
-func runDatabaseTests(source string) (int, error) {
+func runDatabaseTests(source string, dbPkgs []dbPkg) (dbTestReport, error) {
+	var none dbTestReport
+	pkgs := importPaths(dbPkgs)
+	if len(pkgs) == 0 {
+		return none, fmt.Errorf("no package in %s has a *_db_test.go file, so nothing would be proved", source)
+	}
+
 	db, err := openDatabase(true)
 	if err != nil {
-		return 0, fmt.Errorf("the database tests could not run: %w", err)
+		return none, fmt.Errorf("the database tests could not run: %w", err)
 	}
 	defer db.close()
 
@@ -322,20 +604,30 @@ func runDatabaseTests(source string) (int, error) {
 	n, err := scratchdb.Sweep(sweepCtx, db.connString)
 	cancel()
 	if err != nil {
-		return 0, fmt.Errorf("the database tests could not run: %w", err)
+		return none, fmt.Errorf("the database tests could not run: %w", err)
 	}
 	if n > 0 {
 		logx.Info("update: removed %d leftover test database(s)", n)
 	}
 
-	args := append([]string{"test", "-count=1", "-v", "-run", "^TestDB"}, dbTestPackages...)
-	cmd := exec.Command("go", args...)
-	cmd.Dir = source
-	counter := &countingWriter{out: os.Stdout}
-	cmd.Stdout, cmd.Stderr = counter, os.Stderr
-	cmd.Env = append(os.Environ(), scratchdb.EnvURL+"="+db.connString)
-	logx.Info("update: running the database tests")
-	runErr := cmd.Run()
+	env := append(os.Environ(), scratchdb.EnvURL+"="+db.connString)
+	logx.Info("update: %d package(s) hold database tests", len(pkgs))
+	expected, listErr := listDBTests(source, pkgs, env)
+
+	var counter *countingWriter
+	var runErr error
+	if listErr == nil {
+		// -p 1: one package at a time, so the -v output of two packages is never
+		// mixed and every result line can be pinned to the package that ends its block.
+		args := append([]string{"test", "-count=1", "-v", "-p", "1", "-run", "^TestDB"}, pkgs...)
+		cmd := exec.Command("go", args...)
+		cmd.Dir = source
+		counter = &countingWriter{out: os.Stdout}
+		cmd.Stdout, cmd.Stderr = counter, os.Stderr
+		cmd.Env = env
+		logx.Info("update: running the database tests")
+		runErr = cmd.Run()
+	}
 
 	// Always, also after a failure: a crashed run leaves its databases behind.
 	sweepCtx, cancel = context.WithTimeout(ctx, time.Minute)
@@ -344,19 +636,28 @@ func runDatabaseTests(source string) (int, error) {
 	}
 	cancel()
 
+	if listErr != nil {
+		return none, fmt.Errorf("the database tests could not run: %w", listErr)
+	}
+	checkErr := checkExpected(pkgs, expected, counter.results())
 	if runErr != nil {
-		return 0, fmt.Errorf("the database tests failed (%v).", runErr)
+		msg := fmt.Sprintf("the database tests failed (%v).", runErr)
+		if checkErr != nil {
+			msg += " Did not pass: " + checkErr.Error() + "."
+		}
+		return none, errors.New(msg)
 	}
-	// With the test database configured nothing may skip: a skip means the run did
-	// not test what it claims to, so it fails the update like a failing test.
-	if counter.skipped > 0 {
-		return 0, fmt.Errorf("the database tests failed: %d skipped when none may (%s).",
-			counter.skipped, strings.Join(counter.skippedNames, ", "))
+	if checkErr != nil {
+		return none, fmt.Errorf("the database tests failed: not every expected test passed. %s.", checkErr.Error())
 	}
-	if counter.passed == 0 {
-		return 0, fmt.Errorf("no database test ran, so nothing was proved")
+
+	rep := dbTestReport{Packages: map[string]int{}}
+	for _, pkg := range pkgs {
+		c := len(expected[pkg])
+		rep.Packages[shortPkg(pkg)] = c
+		rep.Total += c
 	}
-	return counter.passed, nil
+	return rep, nil
 }
 
 // ── bringing the database up ────────────────────────────────────────────────

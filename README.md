@@ -164,31 +164,66 @@ su - bombers -c 'bombers update' && { systemctl stop BombersServer; su - bombers
 ```
 
 **`bombers update`** pulls the checkout it recorded at install time and builds the
-new binary beside the installed one (`<binary>.new`) without installing it. Then
-it runs the **database tests** against throwaway databases on your Postgres
+new binary beside the installed one (`<binary>.new`) without installing it. Then,
+**when the update could change what they prove**, it runs the **database tests**
+against throwaway databases on your Postgres
 (`bombers_test_<random>`, created and dropped by the tests; the live database is
 never touched, and any left behind by a crash are swept before and after). With
 the embedded Postgres it uses the running server's own database server; the
 `bombers` user there can create databases. With your own Postgres, the user in
 `DATABASE_URL` needs `ALTER ROLE <user> CREATEDB;`.
 
-- **If the tests pass** you see `Update ready: built, and N database tests
-  passed.` and the three commands to finish. A small record beside the staged
-  binary (`<binary>.new.json`) notes the commit that was tested.
+- **If the tests pass** you see one line per package (`internal/bugreports  11
+  passed`), then `Update ready: built, and N database tests passed.` and the three
+  commands to finish. A small record beside the staged binary
+  (`<binary>.new.json`) notes the commit that was tested and the count per package.
+- **If nothing changed** you see `No database change and no change to code with
+  database tests since the installed version: database tests skipped.` The stage
+  record then says `tests: 0` and `skipped_reason: "no database change"`. A skip
+  is not a failure. `bombers update --test` runs them anyway. (Only `update`,
+  `update --test` and `update apply` are accepted.)
 - **If they fail** the test output is shown, the staged binary is deleted and you
   see `The update stopped` and `Nothing was changed. The running server is
   untouched`. Fix it, push, and run `bombers update` again.
 
+**What fails the update:** any expected test that did not pass, named by package
+as missing, skipped or failed; a package that has a `*_db_test.go` file but no
+`TestDB` test; or a checkout with no such package at all.
+
 **`bombers update apply`** refuses while the server is running. It also refuses
 when nothing is staged, or when the checkout moved since the tests ran (run
 `bombers update` again: untested code is never applied) or has uncommitted
-changes. A database test that skips counts as a failure. Otherwise it applies
-pending migrations from the checkout, then swaps the binary in and deletes the
-record. If the migration fails the binary is left as it was and the staged build
-is kept so you can retry. It does not start the server.
+changes. Otherwise it applies pending migrations from the checkout, and only once
+that succeeded writes `installed.json` beside `install.json` in the data
+directory (the tested commit, and a sha256 per migration file, line endings
+normalised), then swaps the binary in and deletes the stage record. If the
+migration fails the binary is left as it was and the staged build is kept so you
+can retry. It does not start the server.
 
-The database tests are the `TestDB...` tests in the packages listed in
-`dbTestPackages` (`cmd/bombers/update.go`). Locally they skip unless
+**When the database tests run.** A database test that skips counts as a failure
+*when the tests run*. They run when any of these holds, and the update prints which:
+a migration file was added, removed or edited against `installed.json`; code
+changed (`git diff --name-only <installed commit> HEAD`) in the database-tested
+packages or anything in this module they import (test files included, found with
+`go list -deps -test`), or in `go.mod` / `go.sum` (a dependency bump changes
+database behaviour); the live database disagrees with the checkout (an applied
+version with no file, or a file never applied); or `--test` was given. The update
+says which, for example `code the database tests check changed: internal/auth,
+go.mod`. A changed file counts only for the directory it sits in directly: a
+nested directory is watched only if something imports it.
+Every doubt also runs them: no `installed.json` yet (the first update), no commit
+in it, a checkout that is not git, a commit the checkout does not have,
+`go list -deps` failing, or a database that cannot be reached for the check. The
+rule is new, so it takes effect from the update after the one that installs it,
+since the old installed binary runs each update.
+
+The database tests are the `TestDB...` tests in every package that has a
+`*_db_test.go` file. Nothing lists them: the update **discovers** the packages from
+the checkout it just pulled (`go list ./...`), asks `go test -list` which tests
+that makes, runs them one package at a time, and checks every one passed. Because
+the list comes from the code being tested and not from the binary running the
+update, a new package is tested on its very first deploy (only a change to this
+discovery logic itself lands one update late). Locally they skip unless
 `BOMBERS_TEST_DATABASE_URL` points at a Postgres you may create databases on.
 
 With no install record (a binary that was never `bombers install`ed) there is no
