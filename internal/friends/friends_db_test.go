@@ -18,10 +18,12 @@ import (
 // WHO is nudged by each write. They skip on a desktop with no database. The ids
 // are the ULID-shaped constants cancel_test.go declares (me < them < other).
 
+// The ids are upper-case ULIDs, and users_username_canonical_matches requires
+// username_canonical to be the lower-cased username, so it is lower($1).
 func dbAddUser(t *testing.T, pool *pgxpool.Pool, id string) {
 	t.Helper()
 	if _, err := pool.Exec(context.Background(),
-		`INSERT INTO users (id, username, username_canonical, friend_code) VALUES ($1, $1, $1, $1)`, id); err != nil {
+		`INSERT INTO users (id, username, username_canonical, friend_code) VALUES ($1, $1, lower($1), $1)`, id); err != nil {
 		t.Fatalf("insert user %s: %v", id, err)
 	}
 }

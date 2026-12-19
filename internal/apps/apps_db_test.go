@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -30,8 +31,13 @@ func tinyApp(id, marker string) []byte {
 	return b
 }
 
-// publish builds a real ready copy (wiring 1, the only one this server builds)
-// and stores it, the way the handler does.
+// fakeWiring is a wiring no builder exists for, far past any real one, so a row
+// at it can stand for "another wiring" whatever the newest real wiring is.
+const fakeWiring = 900
+
+// publish builds a real ready copy for every wiring this server has a builder
+// for (readycopy.Wirings), the way a real server does while older clients are
+// seen, and stores them, the way the handler does.
 func publish(t *testing.T, pool *pgxpool.Pool, id, marker string, contract int) {
 	t.Helper()
 	raw := tinyApp(id, marker)
@@ -39,7 +45,7 @@ func publish(t *testing.T, pool *pgxpool.Pool, id, marker string, contract int) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	copies, err := readycopy.BuildAll([]int{readycopy.Wiring}, readycopy.App, raw, contract, nil, nil)
+	copies, err := readycopy.BuildAll(readycopy.Wirings(), readycopy.App, raw, contract, nil, nil)
 	if err != nil {
 		t.Fatalf("build %s: %v", id, err)
 	}
@@ -78,12 +84,12 @@ func copyCount(t *testing.T, pool *pgxpool.Pool, id string) int {
 	return n
 }
 
-// addFakeWiring2 stores a copy for a wiring this server cannot build, so the
-// per-wiring behaviour can be seen with more than one row.
-func addFakeWiring2(t *testing.T, pool *pgxpool.Pool, id string) {
+// addFakeWiring stores a copy for fakeWiring, a wiring this server cannot build,
+// so a row a publish would never write can be told apart from the real ones.
+func addFakeWiring(t *testing.T, pool *pgxpool.Pool, id string) {
 	t.Helper()
-	exec(t, pool, `INSERT INTO app_ready_copies (app_id, wiring, contract, esbuild, code) VALUES ($1, 2, 1, $2, 'WIRING2')`,
-		id, readycopy.EsbuildVersion)
+	exec(t, pool, `INSERT INTO app_ready_copies (app_id, wiring, contract, esbuild, code) VALUES ($1, $2, 1, $3, 'FAKE')`,
+		id, fakeWiring, readycopy.EsbuildVersion)
 }
 
 func exec(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) {
@@ -125,7 +131,7 @@ func TestDBPublishStoresOneRowPerWiring(t *testing.T) {
 		t.Fatal(err)
 	}
 	two := base
-	two.Wiring = 2
+	two.Wiring = fakeWiring
 	two.Code = "TWO"
 	if err := PublishBuilt(context.Background(), pool, info, raw, 1, []readycopy.Copy{base, two}); err != nil {
 		t.Fatal(err)
@@ -133,8 +139,8 @@ func TestDBPublishStoresOneRowPerWiring(t *testing.T) {
 	if n := copyCount(t, pool, "notes"); n != 2 {
 		t.Fatalf("%d rows, want 2", n)
 	}
-	if c := copyOf(t, pool, "notes", 2); c.Code != "TWO" {
-		t.Fatalf("wiring 2 row: %+v", c)
+	if c := copyOf(t, pool, "notes", fakeWiring); c.Code != "TWO" {
+		t.Fatalf("second wiring row: %+v", c)
 	}
 }
 
@@ -142,7 +148,7 @@ func TestDBRepublishReplacesBothAndRestoresTheSource(t *testing.T) {
 	pool := dbtest.New(t)
 	ctx := context.Background()
 	publish(t, pool, "notes", "first", 1)
-	addFakeWiring2(t, pool, "notes")
+	addFakeWiring(t, pool, "notes")
 	before := readyOf(t, pool, "notes").Code
 
 	if _, err := DeleteSource(ctx, pool, "notes"); err != nil {
@@ -163,9 +169,14 @@ func TestDBRepublishReplacesBothAndRestoresTheSource(t *testing.T) {
 	if after.Code == before || after.Contract != 2 {
 		t.Fatalf("ready copy was not replaced: %+v", after)
 	}
-	// The replace is a replace: the old wiring-2 row is gone, not left behind.
-	if n := copyCount(t, pool, "notes"); n != 1 {
-		t.Fatalf("%d rows after a republish, want 1", n)
+	// The replace is a replace: the fake wiring's row is gone, not left behind,
+	// and what is there is one real copy per wiring.
+	if n := copyCount(t, pool, "notes"); n != len(readycopy.Wirings()) {
+		t.Fatalf("%d rows after a republish, want %d", n, len(readycopy.Wirings()))
+	}
+	var fake int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM app_ready_copies WHERE app_id = 'notes' AND wiring = $1`, fakeWiring).Scan(&fake); err != nil || fake != 0 {
+		t.Fatalf("the fake wiring's row survived a republish: %d %v", fake, err)
 	}
 }
 
@@ -225,13 +236,13 @@ func TestDBRebuildStale(t *testing.T) {
 func TestDBRebuildLeavesOtherWiringsAlone(t *testing.T) {
 	pool := dbtest.New(t)
 	publish(t, pool, "notes", "one", 1)
-	addFakeWiring2(t, pool, "notes")
+	addFakeWiring(t, pool, "notes")
 
 	built, failed, err := RebuildStale(context.Background(), pool, true, []int{readycopy.Wiring})
 	if err != nil || built != 1 || failed != 0 {
 		t.Fatalf("built %d failed %d err %v", built, failed, err)
 	}
-	if c := copyOf(t, pool, "notes", 2); c.Code != "WIRING2" {
+	if c := copyOf(t, pool, "notes", fakeWiring); c.Code != "FAKE" {
 		t.Fatalf("a wiring that was not asked for was touched: %+v", c)
 	}
 }
@@ -248,7 +259,7 @@ func TestDBDeleteSource(t *testing.T) {
 
 	// No copy of the newest wiring: refused (a copy of another wiring is not enough).
 	exec(t, pool, `DELETE FROM app_ready_copies WHERE app_id = 'notes'`)
-	addFakeWiring2(t, pool, "notes")
+	addFakeWiring(t, pool, "notes")
 	if _, err := DeleteSource(ctx, pool, "notes"); !errors.Is(err, ErrNoReadyCopy) {
 		t.Fatalf("no copy: %v", err)
 	}
@@ -297,25 +308,28 @@ func TestDBAdminItemsSumsEveryCopy(t *testing.T) {
 	pool := dbtest.New(t)
 	ctx := context.Background()
 	publish(t, pool, "notes", "one", 1)
-	one := len(readyOf(t, pool, "notes").Code)
-	addFakeWiring2(t, pool, "notes")
+	realBytes := 0
+	for _, w := range readycopy.Wirings() {
+		realBytes += len(copyOf(t, pool, "notes", w).Code)
+	}
+	addFakeWiring(t, pool, "notes")
 
 	items, err := AdminItems(ctx, pool)
 	if err != nil || len(items) != 1 {
 		t.Fatalf("items %v err %v", items, err)
 	}
-	if want := int64(one + len("WIRING2")); items[0].ReadyBytes != want {
+	if want := int64(realBytes + len("FAKE")); items[0].ReadyBytes != want {
 		t.Fatalf("ready_bytes %d, want %d", items[0].ReadyBytes, want)
 	}
 	if !items[0].HasReady || items[0].ReadyStale {
 		t.Fatalf("newest-wiring state: %+v", items[0])
 	}
 
-	// An item with only an older wiring's copy has no ready copy as far as the
-	// newest wiring goes.
-	exec(t, pool, `DELETE FROM app_ready_copies WHERE app_id = 'notes' AND wiring = 1`)
+	// An item with only a copy of some other wiring has no ready copy as far as
+	// the newest wiring goes.
+	exec(t, pool, `DELETE FROM app_ready_copies WHERE app_id = 'notes' AND wiring <> $1`, fakeWiring)
 	items, _ = AdminItems(ctx, pool)
-	if items[0].HasReady || items[0].ReadyBytes != int64(len("WIRING2")) {
+	if items[0].HasReady || items[0].ReadyBytes != int64(len("FAKE")) {
 		t.Fatalf("only an older copy: %+v", items[0])
 	}
 }
@@ -383,7 +397,7 @@ func get(t *testing.T, h http.Handler, path string) (int, map[string]json.RawMes
 func TestDBBundleServesTheCopyOfTheWiringAsked(t *testing.T) {
 	pool := dbtest.New(t)
 	publish(t, pool, "notes", "one", 1)
-	addFakeWiring2(t, pool, "notes")
+	addFakeWiring(t, pool, "notes")
 	h := bundleRouter(pool)
 
 	// Absent means 1.
@@ -395,9 +409,13 @@ func TestDBBundleServesTheCopyOfTheWiringAsked(t *testing.T) {
 	if err := json.Unmarshal(body["ready"], &c); err != nil || c.Wiring != 1 || c.Code == "" {
 		t.Fatalf("default ready: %s (%v)", body["ready"], err)
 	}
-	code, body = get(t, h, "/apps/notes/bundle?wiring=2")
-	if code != 200 || !strings.Contains(string(body["ready"]), "WIRING2") {
-		t.Fatalf("wiring 2: %d %s", code, body["ready"])
+	code, body = get(t, h, "/apps/notes/bundle?wiring="+strconv.Itoa(readycopy.Wiring))
+	if err := json.Unmarshal(body["ready"], &c); code != 200 || err != nil || c.Wiring != readycopy.Wiring || c.Code == "" {
+		t.Fatalf("newest wiring: %d %s (%v)", code, body["ready"], err)
+	}
+	code, body = get(t, h, "/apps/notes/bundle?wiring="+strconv.Itoa(fakeWiring))
+	if code != 200 || !strings.Contains(string(body["ready"]), "FAKE") {
+		t.Fatalf("fake wiring: %d %s", code, body["ready"])
 	}
 	// A wiring with no copy: no `ready` key at all, the rest unchanged.
 	code, body = get(t, h, "/apps/notes/bundle?wiring=3")
@@ -433,7 +451,13 @@ func TestDBReadyRoute(t *testing.T) {
 		t.Fatalf("copy: %s (%v)", body["ready"], err)
 	}
 
-	code, body = get(t, h, "/apps/notes/ready?wiring=2")
+	code, body = get(t, h, "/apps/notes/ready?wiring="+strconv.Itoa(readycopy.Wiring))
+	c = readycopy.Copy{}
+	if err := json.Unmarshal(body["ready"], &c); code != 200 || err != nil || c.Wiring != readycopy.Wiring {
+		t.Fatalf("newest wiring: %d %s (%v)", code, body["ready"], err)
+	}
+	// No builder and no row for wiring 3.
+	code, body = get(t, h, "/apps/notes/ready?wiring=3")
 	if code != 404 || string(body["error"]) != `"no_ready_copy"` {
 		t.Fatalf("no copy: %d %s", code, body["error"])
 	}
