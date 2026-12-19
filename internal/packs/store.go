@@ -16,11 +16,31 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/tabuhana/bombers-server/internal/announce"
+	"github.com/tabuhana/bombers-server/internal/staging"
 )
 
 // ErrNotFound is returned for an unknown pack or asset.
 var ErrNotFound = errors.New("pack not found")
+
+// dbExecutor is the subset of pgx methods the queries need; both *pgxpool.Pool
+// and pgx.Tx satisfy it.
+type dbExecutor interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// BundleInfo is what the server reads out of pack.json to publish it: the
+// denormalized listing columns. Everything else in the bundle stays opaque.
+type BundleInfo struct {
+	ID      string
+	Name    string
+	Version string
+}
 
 // BundleLimit caps one published bundle. pack.json is metadata and theme
 // variables, not media — assets are separate objects — so this stays small on
@@ -99,37 +119,108 @@ func ValidAssetPath(p string) bool {
 // this fits them twice over, and anything past it is honestly two packs.
 const MaxThemesPerPack = 12
 
+// asset_set = NULL: this is the LEGACY publish (no staged_assets), whose files
+// are PUT afterwards into the flat layout packs/<id>/<path>, so that is what must
+// be served. A staged publish sets asset_set to its stage id instead
+// (commitUpsertSQL in staged.go).
 const upsertSQL = `
-INSERT INTO packs (id, name, version, bundle, updated_at)
-VALUES ($1, $2, $3, $4, NOW())
+INSERT INTO packs (id, name, version, bundle, updated_at, asset_set)
+VALUES ($1, $2, $3, $4, NOW(), NULL)
 ON CONFLICT (id) DO UPDATE SET
   name       = EXCLUDED.name,
   version    = EXCLUDED.version,
   bundle     = EXCLUDED.bundle,
-  updated_at = NOW()
+  updated_at = NOW(),
+  asset_set  = NULL
 `
 
-// Upsert publishes (or republishes) a pack.
+// Upsert publishes (or republishes) a pack the legacy way: live at once, announcing
+// nothing. The console's old path and the tests call it; the HTTP handler calls
+// PublishLegacy to learn what was displaced.
 func Upsert(ctx context.Context, pool *pgxpool.Pool, rec Record) error {
-	if len(rec.Bundle) > BundleLimit {
-		return fmt.Errorf("bundle is %d bytes; the limit is %d", len(rec.Bundle), BundleLimit)
-	}
-	if _, err := pool.Exec(ctx, upsertSQL, rec.ID, rec.Name, rec.Version, rec.Bundle); err != nil {
-		return fmt.Errorf("publish pack: %w", err)
-	}
-	return nil
+	_, err := PublishLegacy(ctx, pool, rec)
+	return err
 }
 
-const deleteSQL = `DELETE FROM packs WHERE id = $1`
+// LegacyOld is what a legacy publish displaced, for the caller to remove from
+// storage once the publish has landed.
+type LegacyOld struct {
+	// Set is the asset_set the pack pointed at before ("" when it was NULL).
+	Set string
+	// Stage is the pending stage this publish deleted ("" for none).
+	Stage string
+}
 
-// Delete unpublishes a pack. Its asset ROWS cascade; the caller removes the
-// stored bytes.
-func Delete(ctx context.Context, pool *pgxpool.Pool, id string) (bool, error) {
-	tag, err := pool.Exec(ctx, deleteSQL, id)
-	if err != nil {
-		return false, fmt.Errorf("unpublish pack: %w", err)
+// PublishLegacy is Upsert, also reporting what it displaced. It is the publish an
+// old client makes (no staged_assets): live at once, no push (see the handler for
+// why). In the same transaction it points the pack back at the flat layout
+// (asset_set = NULL, in upsertSQL) and deletes the pack's pending stage, so a
+// stage from a newer client can never commit over this publish later.
+func PublishLegacy(ctx context.Context, pool *pgxpool.Pool, rec Record) (LegacyOld, error) {
+	var old LegacyOld
+	if len(rec.Bundle) > BundleLimit {
+		return old, fmt.Errorf("bundle is %d bytes; the limit is %d", len(rec.Bundle), BundleLimit)
 	}
-	return tag.RowsAffected() > 0, nil
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return old, fmt.Errorf("publish pack %s: %w", rec.ID, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var oldSet *string
+	if err := tx.QueryRow(ctx, `SELECT asset_set FROM packs WHERE id = $1`, rec.ID).Scan(&oldSet); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return old, fmt.Errorf("publish pack %s: read live set: %w", rec.ID, err)
+	}
+	if oldSet != nil {
+		old.Set = *oldSet
+	}
+	if err := tx.QueryRow(ctx, deleteStageForPackSQL, rec.ID).Scan(&old.Stage); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return old, fmt.Errorf("publish pack %s: clear pending stage: %w", rec.ID, err)
+	}
+	if _, err := tx.Exec(ctx, upsertSQL, rec.ID, rec.Name, rec.Version, rec.Bundle); err != nil {
+		return old, fmt.Errorf("publish pack: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return LegacyOld{}, fmt.Errorf("publish pack %s: commit: %w", rec.ID, err)
+	}
+	return old, nil
+}
+
+// Unpublish removes a pack from the store, and its pending stage if it has one,
+// in ONE transaction. removed reports whether the pack itself existed; stageID is
+// the pending stage that was deleted ("" for none), which can be set when
+// removed is false (a first publish that never finished). The asset ROWS cascade.
+//
+// The `removed` push is sent from inside this transaction, so it is delivered
+// only if the delete really committed, and only when a row was removed (an
+// unpublish of nothing announces nothing).
+//
+// The caller removes the BYTES afterwards (RemoveItemFiles: the flat folder and
+// every set, the stage's included).
+func Unpublish(ctx context.Context, pool *pgxpool.Pool, id string) (removed bool, stageID string, err error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return false, "", fmt.Errorf("unpublish pack %s: %w", id, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := tx.QueryRow(ctx, deleteStageForPackSQL, id).Scan(&stageID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return false, "", fmt.Errorf("unpublish pack %s: delete stage: %w", id, err)
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM packs WHERE id = $1`, id)
+	if err != nil {
+		return false, "", fmt.Errorf("unpublish pack %s: %w", id, err)
+	}
+	removed = tag.RowsAffected() > 0
+	if removed {
+		if err := announce.StoreRemoved(ctx, tx, announce.StorePack, id); err != nil {
+			return false, "", fmt.Errorf("unpublish pack %s: announce: %w", id, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, "", fmt.Errorf("unpublish pack %s: commit: %w", id, err)
+	}
+	return removed, stageID, nil
 }
 
 const listSQL = `SELECT id, name, version, bundle FROM packs ORDER BY name`
@@ -159,9 +250,9 @@ const existsSQL = `SELECT EXISTS (SELECT 1 FROM packs WHERE id = $1)`
 // Exists reports whether a pack is published without pulling its bundle — what
 // an asset upload needs to know before it writes anything, since an asset only
 // means something as part of a published pack.
-func Exists(ctx context.Context, pool *pgxpool.Pool, id string) (bool, error) {
+func Exists(ctx context.Context, db dbExecutor, id string) (bool, error) {
 	var found bool
-	if err := pool.QueryRow(ctx, existsSQL, id).Scan(&found); err != nil {
+	if err := db.QueryRow(ctx, existsSQL, id).Scan(&found); err != nil {
 		return false, fmt.Errorf("check pack: %w", err)
 	}
 	return found, nil
@@ -231,8 +322,8 @@ ORDER BY path
 
 // ListAssets returns a pack's asset manifest — what an installer needs to
 // fetch, and how big the download is.
-func ListAssets(ctx context.Context, pool *pgxpool.Pool, packID string) ([]Asset, error) {
-	rows, err := pool.Query(ctx, listAssetsSQL, packID)
+func ListAssets(ctx context.Context, db dbExecutor, packID string) ([]Asset, error) {
+	rows, err := db.Query(ctx, listAssetsSQL, packID)
 	if err != nil {
 		return nil, fmt.Errorf("list assets: %w", err)
 	}
@@ -249,21 +340,35 @@ func ListAssets(ctx context.Context, pool *pgxpool.Pool, packID string) ([]Asset
 	return assets, rows.Err()
 }
 
+// getAssetSQL joins the pack so one query yields both the asset row and the file
+// set the pack's files live in (NULL = the flat layout).
 const getAssetSQL = `
-SELECT content_type, size_bytes
-FROM pack_assets
-WHERE pack_id = $1 AND path = $2
+SELECT s.content_type, s.size_bytes, p.asset_set
+FROM pack_assets s
+JOIN packs p ON p.id = s.pack_id
+WHERE s.pack_id = $1 AND s.path = $2
 `
 
-// GetAsset returns one asset's metadata (the bytes come from object storage).
-func GetAsset(ctx context.Context, pool *pgxpool.Pool, packID, path string) (*Asset, error) {
+// GetAsset returns one asset's metadata and the pack's asset_set (nil = the flat
+// layout); the bytes come from object storage under ObjectKey(packID, set, path).
+func GetAsset(ctx context.Context, db dbExecutor, packID, path string) (*Asset, *string, error) {
 	a := Asset{Path: path}
-	err := pool.QueryRow(ctx, getAssetSQL, packID, path).Scan(&a.ContentType, &a.Size)
+	var set *string
+	err := db.QueryRow(ctx, getAssetSQL, packID, path).Scan(&a.ContentType, &a.Size, &set)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
+		return nil, nil, ErrNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("get asset: %w", err)
+		return nil, nil, fmt.Errorf("get asset: %w", err)
 	}
-	return &a, nil
+	return &a, set, nil
+}
+
+// ObjectKey is where an asset's bytes are read from: the pack's file set when it
+// has one, else the flat layout every pack had before staged publishes.
+func ObjectKey(packID string, set *string, path string) string {
+	if set != nil {
+		return staging.SetKey(storeWord, packID, *set, path)
+	}
+	return AssetKey(packID, path)
 }

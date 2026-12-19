@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/tabuhana/bombers-server/internal/media"
 )
 
 // How long any single console command may hold a DB connection. It bounds work and
@@ -31,9 +33,11 @@ const commandTimeout = 5 * time.Second
 // server down; it keeps the registry uniform (every command is just a run fn).
 var errStop = errors.New("stop requested")
 
-// objectStore is the narrow slice of the media storage the console needs: a
-// reachability probe for the `status` command. Keeping it an interface leaves
-// the console decoupled from the media package (and trivially stubbable).
+// objectStore is the narrow slice of the media storage that the account
+// clean-up helpers (removeProfileMedia, removeMessageImages) need, so their
+// tests can hand in a stub. The Console itself holds the full media.Store,
+// because a staged publish, its sweep and an unpublish's file removal are the
+// stores' own functions and take the whole store; a real store satisfies both.
 type objectStore interface {
 	Ping(ctx context.Context) error
 	// Publishing a game writes its assets; unpublishing removes them. The
@@ -46,7 +50,7 @@ type objectStore interface {
 // over lines read from stdin.
 type Console struct {
 	pool      *pgxpool.Pool
-	media     objectStore
+	media     media.Store
 	startedAt time.Time
 	host      string
 	port      string
@@ -65,10 +69,10 @@ type command struct {
 	run     func(ctx context.Context, c *Console, args []string) error
 }
 
-func New(pool *pgxpool.Pool, media objectStore, startedAt time.Time, host, port string) *Console {
+func New(pool *pgxpool.Pool, store media.Store, startedAt time.Time, host, port string) *Console {
 	return &Console{
 		pool:      pool,
-		media:     media,
+		media:     store,
 		startedAt: startedAt,
 		host:      host,
 		port:      port,

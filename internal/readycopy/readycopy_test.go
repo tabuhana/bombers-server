@@ -81,6 +81,10 @@ func TestStale(t *testing.T) {
 	if !Stale(Copy{Wiring: Wiring + 1, Esbuild: EsbuildVersion}) {
 		t.Fatal("another wiring is stale")
 	}
+	// Wiring 1 has a builder, so it is not stale for being older than the newest 2.
+	if Stale(Copy{Wiring: 1, Esbuild: EsbuildVersion}) {
+		t.Fatal("an older wiring with a builder is not stale")
+	}
 	if !Stale(Copy{Wiring: Wiring, Esbuild: "0.0.1"}) {
 		t.Fatal("another compiler is stale")
 	}
@@ -110,8 +114,8 @@ func TestStaleOlderWiringWithABuilder(t *testing.T) {
 
 func TestWiringsRegistry(t *testing.T) {
 	got := Wirings()
-	if len(got) != 1 || got[0] != 1 {
-		t.Fatalf("Wirings() = %v, want [1]", got)
+	if len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Fatalf("Wirings() = %v, want [1 2]", got)
 	}
 	if got[len(got)-1] != Wiring {
 		t.Fatalf("the newest wiring %d is not the last of %v", Wiring, got)
@@ -125,13 +129,37 @@ func TestBuildForMatchesBuild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := BuildFor(1, App, []byte(tinyAppBundle), 3, nil)
+	got, err := BuildFor(2, App, []byte(tinyAppBundle), 3, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Code != want.Code || got.Contract != want.Contract || got.Wiring != 1 || got.Esbuild != want.Esbuild ||
+	if got.Code != want.Code || got.Contract != want.Contract || got.Wiring != 2 || want.Wiring != 2 || got.Esbuild != want.Esbuild ||
 		strings.Join(got.Parts, ",") != strings.Join(want.Parts, ",") {
-		t.Fatalf("BuildFor(1) = %+v, Build = %+v", got, want)
+		t.Fatalf("BuildFor(2) = %+v, Build = %+v", got, want)
+	}
+	// The two wirings really differ for an app (defineApp vs defineNode).
+	old, err := BuildFor(1, App, []byte(tinyAppBundle), 3, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old.Wiring != 1 || old.Code == want.Code {
+		t.Fatalf("wiring 1 app copy should differ from wiring 2: %+v", old)
+	}
+}
+
+// Games have no synthesized entry, so both wirings make the same code.
+func TestGameIdenticalAcrossWirings(t *testing.T) {
+	g := []byte(`{"manifest":{"id":"g","name":"G"},"files":{"index.js":"export default 1"}}`)
+	a, err := BuildFor(1, Game, g, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := BuildFor(2, Game, g, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Code != b.Code || a.Wiring != 1 || b.Wiring != 2 {
+		t.Fatalf("game copies differ: %+v %+v", a, b)
 	}
 }
 
@@ -188,11 +216,39 @@ func TestBuildSetRule(t *testing.T) {
 	if len(skipped) != 1 || skipped[0] != 0 {
 		t.Fatalf("skipped = %v, want [0] once (duplicates are one wiring)", skipped)
 	}
+
+	// With the newest being 2: wiring 1 failing is skipped, wiring 2 failing refuses.
+	if Wiring != 2 {
+		t.Fatalf("this test is written for newest = 2, got %d", Wiring)
+	}
+	skipped = nil
+	cs, err = BuildSet([]int{1, 2}, func(w int) (Copy, error) {
+		if w == 1 {
+			return Copy{}, boom
+		}
+		return Copy{Wiring: w}, nil
+	}, func(w int, _ error) { skipped = append(skipped, w) })
+	if err != nil || len(cs) != 1 || cs[0].Wiring != 2 || len(skipped) != 1 || skipped[0] != 1 {
+		t.Fatalf("wiring 1 failing: %v %v skipped %v", cs, err, skipped)
+	}
+	_, err = BuildSet([]int{1, 2}, func(w int) (Copy, error) {
+		if w == 2 {
+			return Copy{}, boom
+		}
+		return Copy{Wiring: w}, nil
+	}, nil)
+	if !errors.Is(err, boom) {
+		t.Fatalf("wiring 2 failing must refuse: %v", err)
+	}
 }
 
 func TestWithNewestAndNeedsBuild(t *testing.T) {
-	if got := WithNewest([]int{3, 1, 3}); len(got) != 2 || got[0] != 1 || got[1] != 3 {
+	// The newest (2) is always in; an older wiring with a builder is kept as asked.
+	if got := WithNewest([]int{3, 1, 3}); len(got) != 3 || got[0] != 1 || got[1] != 2 || got[2] != 3 {
 		t.Fatalf("WithNewest = %v", got)
+	}
+	if got := WithNewest([]int{1}); len(got) != 2 || got[0] != 1 || got[1] != Wiring {
+		t.Fatalf("WithNewest([1]) = %v", got)
 	}
 	if got := WithNewest(nil); len(got) != 1 || got[0] != Wiring {
 		t.Fatalf("WithNewest(nil) = %v", got)

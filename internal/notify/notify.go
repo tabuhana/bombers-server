@@ -31,11 +31,28 @@
 // socket reconnects, and some on a timer too — so nothing here blocks, queues
 // for later, or retries. A slow client is dropped rather than allowed to hold up a database
 // write somewhere else in the process.
+//
+// A frame that is dropped is not silently forgotten, though. Each socket keeps a
+// small set of the KINDS it lost frames of (a drop of a `dm` adds "dm"). The
+// socket's one writer, once its queue has drained, writes a single
+// `{"t":"dropped","d":{"kinds":[...]}}` marker (kinds unique and sorted) and
+// empties the set, so the client knows which things to re-read. The marker goes
+// AFTER every frame that was queued before the loss on purpose: those frames are
+// older than whatever a re-read returns, and applying one after the re-read could
+// undo newer state. A dropped `pong` is not counted, because it is a timing sample
+// and not state.
+//
+// Most nudges go to a person (Send, SendMany). Broadcast goes to every socket of
+// every user, for the few things that concern everybody (a new release, a store
+// item going live). MarkLost is for the one listener that can itself miss a
+// broadcast: after it reconnects it marks every socket as having lost those kinds.
 package notify
 
 import (
 	"encoding/json"
+	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/tabuhana/bombers-server/internal/logx"
 )
@@ -107,6 +124,25 @@ const (
 	// socket arriving or going, because `{"from": X}` would say X is at their
 	// computer, which is the one thing they asked not to say.
 	KindPresence = "presence"
+	// KindAbout — an about-card you can read changed. `d` carries {"from": <author
+	// id>}: re-read GET /about/{from}, or GET /me/about when `from` is you (your own
+	// other window saved or deleted a card). It is its own kind and not `profile`
+	// because it is a different read with a different audience: one person, and
+	// never the subject of a private card.
+	KindAbout = "about"
+	// KindRelease — a new client release is offered, or one was taken back (a
+	// rollback). `d` carries {"version": "<v>"|null}; the client asks the updater
+	// again. Broadcast to everyone, since every installed copy cares.
+	KindRelease = "release"
+	// KindStore — a store item went live or was removed. `d` carries {"kind", "id",
+	// "op", "version"?}, so the client re-reads that one shelf. Broadcast to
+	// everyone, for the same reason as release.
+	KindStore = "store"
+	// KindDropped — frames of these kinds were dropped on THIS socket because its
+	// queue was full. `d` carries {"kinds": [sorted, unique]}; the client re-reads
+	// each of them. Written by the socket's own writer after its queue drains, never
+	// by a caller (see the package comment).
+	KindDropped = "dropped"
 )
 
 // sendQueue bounds one connection's backlog. These are tiny and infrequent, so
@@ -124,6 +160,74 @@ type Frame struct {
 // the transport can be swapped without the hub knowing.
 type conn struct {
 	out chan []byte
+	// wake tells the writer "something was marked lost". One slot, sent to without
+	// blocking: it only has to cover the race where the queue emptied (the writer
+	// went idle) before a drop recorded its kind, since nothing else would make an
+	// idle writer look again.
+	wake chan struct{}
+	// mu guards lost, which is written by whoever dropped a frame and taken by the
+	// writer.
+	mu sync.Mutex
+	// lost is the set of kinds this socket has lost frames of since its last marker.
+	lost map[string]struct{}
+}
+
+// makeConn builds a connection with its queue and wake slot.
+func makeConn() *conn {
+	return &conn{out: make(chan []byte, sendQueue), wake: make(chan struct{}, 1)}
+}
+
+// offer queues a frame without blocking. A full queue drops it, and the drop is
+// remembered by kind so the writer can say so afterwards.
+func (c *conn) offer(frame []byte, kind string) {
+	select {
+	case c.out <- frame:
+	default:
+		c.markLost(kind)
+	}
+}
+
+// markLost records kinds as lost and wakes the writer. Never blocks.
+func (c *conn) markLost(kinds ...string) {
+	c.mu.Lock()
+	if c.lost == nil {
+		c.lost = make(map[string]struct{}, len(kinds))
+	}
+	for _, k := range kinds {
+		c.lost[k] = struct{}{}
+	}
+	c.mu.Unlock()
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}
+
+// marker returns the encoded `dropped` frame when it is time to write one, and nil
+// otherwise. It is time when the queue is empty (so the marker follows every frame
+// queued before the loss) and something was lost; it then takes the whole set and
+// resets it. Only the connection's writer calls it.
+func (c *conn) marker() []byte {
+	if len(c.out) != 0 {
+		return nil
+	}
+	c.mu.Lock()
+	if len(c.lost) == 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	kinds := make([]string, 0, len(c.lost))
+	for k := range c.lost {
+		kinds = append(kinds, k)
+	}
+	c.lost = nil
+	c.mu.Unlock()
+	sort.Strings(kinds)
+	frame, err := json.Marshal(Frame{T: KindDropped, D: map[string]any{"kinds": kinds}})
+	if err != nil {
+		return nil
+	}
+	return frame
 }
 
 // Hub tracks who is listening. A user has several connections more often than
@@ -139,6 +243,8 @@ type Hub struct {
 	// already one call away. Set once at wiring, read without a lock because
 	// nothing writes it after that.
 	onPresence func(userID string)
+	// markers counts `dropped` markers written since boot (the admin status view).
+	markers atomic.Int64
 }
 
 func NewHub() *Hub {
@@ -216,13 +322,63 @@ func (h *Hub) Send(userID, kind string, data any) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for c := range h.byUser[userID] {
-		select {
-		case c.out <- frame:
-		default:
-			// Backed up. Dropping is correct: the client will catch this on its
-			// next refresh, and blocking here would punish an unrelated request.
+		// Backed up means dropped, which is correct: blocking here would punish an
+		// unrelated request. offer remembers the kind so the writer can tell the
+		// client what to re-read.
+		c.offer(frame, kind)
+	}
+}
+
+// Broadcast nudges every socket of every connected user with one frame, encoded
+// once. It is for the few things that concern everybody (a release, a store item).
+// Same rule as Send: never blocks, and a full queue drops and records the kind.
+// The lock is held only to copy the connections, not while queueing.
+func (h *Hub) Broadcast(kind string, data any) {
+	if h == nil {
+		return
+	}
+	frame, err := json.Marshal(Frame{T: kind, D: data})
+	if err != nil {
+		logx.Error("notify: encode %s: %v", kind, err)
+		return
+	}
+	for _, c := range h.snapshot() {
+		c.offer(frame, kind)
+	}
+}
+
+// MarkLost records kinds as lost on every socket and wakes each writer, which will
+// write one `dropped` marker once its queue drains. For the announce listener:
+// after it reconnects, a release or store frame may have gone out while nobody was
+// listening, so every socket must be told to re-read.
+func (h *Hub) MarkLost(kinds ...string) {
+	if h == nil || len(kinds) == 0 {
+		return
+	}
+	for _, c := range h.snapshot() {
+		c.markLost(kinds...)
+	}
+}
+
+// DroppedMarkers is how many `dropped` markers have been written since boot.
+func (h *Hub) DroppedMarkers() int64 {
+	if h == nil {
+		return 0
+	}
+	return h.markers.Load()
+}
+
+// snapshot copies every open connection, so callers can queue without the lock.
+func (h *Hub) snapshot() []*conn {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	var all []*conn
+	for _, set := range h.byUser {
+		for c := range set {
+			all = append(all, c)
 		}
 	}
+	return all
 }
 
 // SendMany nudges several users with one encode. Used where a single change is

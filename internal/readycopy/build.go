@@ -62,6 +62,12 @@ var partName = regexp.MustCompile(`^[a-z0-9-]+$`)
 // (client: compile.ts PieceName, pickEntry, synthesizeEntry).
 var pieceOrder = []string{"screen", "tile", "widget", "modal", "commands", "offers", "share"}
 
+// pieceOrder2 is wiring 2's: an app has a screen, a widget and a share, and every
+// other file (tile.jsx, modal.jsx, commands.js, offers.js, node.js) is an ordinary
+// file, bundled only if something imports it (client: compile.ts PieceName,
+// pickEntry, synthesizeEntry).
+var pieceOrder2 = []string{"screen", "widget", "share"}
+
 // gameEntryCandidates are the conventional entries of a game, in order
 // (client: games/compile.ts ENTRY_CANDIDATES).
 var gameEntryCandidates = []string{"index.tsx", "index.ts", "index.jsx", "index.js", "main.tsx", "main.ts"}
@@ -78,6 +84,34 @@ func refuse(msgs ...string) error { return &BuildError{Messages: msgs} }
 // plain error. Callers go through Build / BuildFor (readycopy.go), which pick the
 // builder by wiring.
 func buildWiring1(kind Kind, bundle []byte, contract int, engineType EngineTypeFunc) (Copy, error) {
+	return buildWith(wiring1Rules, kind, bundle, contract, engineType)
+}
+
+// buildWiring2 is wiring 1 with the client's newer app entry: the defineApp
+// definition, only screen, widget and share wired, no node.js entry, no
+// withoutModal, no size/modalSize/edgeToEdge lines. Games are identical.
+func buildWiring2(kind Kind, bundle []byte, contract int, engineType EngineTypeFunc) (Copy, error) {
+	return buildWith(wiring2Rules, kind, bundle, contract, engineType)
+}
+
+// wiringRules is everything that differs between wirings in an app's entry.
+type wiringRules struct {
+	wiring int
+	// appFiles prepares an app's files before the entry is chosen (wiring 1 drops modals).
+	appFiles func(map[string]string) map[string]string
+	// appEntry chooses an app's entry and its synthesized text, if any.
+	appEntry func(manifest map[string]json.RawMessage, files map[string]string) (string, *string, error)
+}
+
+var wiring1Rules = wiringRules{wiring: 1, appFiles: withoutModal, appEntry: appEntry}
+
+var wiring2Rules = wiringRules{
+	wiring:   2,
+	appFiles: func(f map[string]string) map[string]string { return f },
+	appEntry: appEntry2,
+}
+
+func buildWith(rules wiringRules, kind Kind, bundle []byte, contract int, engineType EngineTypeFunc) (Copy, error) {
 	var b struct {
 		Manifest json.RawMessage   `json:"manifest"`
 		Files    map[string]string `json:"files"`
@@ -105,8 +139,8 @@ func buildWiring1(kind Kind, bundle []byte, contract int, engineType EngineTypeF
 	)
 	switch kind {
 	case App:
-		files = withoutModal(files)
-		e, v, err := appEntry(manifest, files)
+		files = rules.appFiles(files)
+		e, v, err := rules.appEntry(manifest, files)
 		if err != nil {
 			return Copy{}, err
 		}
@@ -137,7 +171,7 @@ func buildWiring1(kind Kind, bundle []byte, contract int, engineType EngineTypeF
 	}
 	// Part names are [a-z0-9-], so byte order is JavaScript's default sort.
 	sort.Strings(parts)
-	return Copy{Code: code, Contract: contract, Wiring: 1, Esbuild: EsbuildVersion, Parts: parts}, nil
+	return Copy{Code: code, Contract: contract, Wiring: rules.wiring, Esbuild: EsbuildVersion, Parts: parts}, nil
 }
 
 // ── the entry ────────────────────────────────────────────────────────────────
@@ -276,6 +310,97 @@ func synthesizeEntry(manifest map[string]json.RawMessage, found map[string]strin
 		lines = append(lines, "  edgeToEdge: true,")
 	}
 	for _, p := range pieceOrder {
+		if _, ok := found[p]; ok {
+			lines = append(lines, "  "+p+": __"+p+",")
+		}
+	}
+	lines = append(lines, "});")
+	return strings.Join(lines, "\n"), nil
+}
+
+// appEntry2 is wiring 2's app entry: always the synthesized one, from screen,
+// widget and share only (client: compile.ts pickEntry). A node.js is an ordinary
+// file here, never the entry.
+func appEntry2(manifest map[string]json.RawMessage, files map[string]string) (string, *string, error) {
+	found := map[string]string{}
+	for _, p := range pieceOrder2 {
+		for _, cand := range []string{p + ".jsx", p + ".js"} {
+			if !jsBlank(files[cand]) {
+				found[p] = cand
+				break
+			}
+		}
+	}
+	if found["screen"] == "" && found["widget"] == "" {
+		// The client's own sentence, verbatim (compile.ts pickEntry).
+		return "", nil, refuse("add a screen.jsx (the page it opens as) or a widget.jsx (its deck face) — those are the files that make an app")
+	}
+	text, err := synthesizeEntry2(manifest, found)
+	if err != nil {
+		return "", nil, err
+	}
+	return entryPath, &text, nil
+}
+
+// synthesizeEntry2 writes wiring 2's entry, line for line what the client's
+// synthesizeEntry writes (compile.ts): joined by "\n", no trailing newline, no
+// size, modalSize or edgeToEdge line.
+func synthesizeEntry2(manifest map[string]json.RawMessage, found map[string]string) (string, error) {
+	var id string
+	if raw, ok := manifest["id"]; ok {
+		_ = json.Unmarshal(raw, &id)
+	}
+	id = jsTrim(id)
+	if id == "" {
+		return "", refuse("the manifest needs an id")
+	}
+	nameRaw, ok := manifest["name"]
+	if !ok {
+		return "", refuse("the manifest needs a name")
+	}
+	name, err := jsStringify(nameRaw)
+	if err != nil {
+		return "", refuse("the manifest's name is not JSON: " + err.Error())
+	}
+
+	lines := []string{"import { defineApp } from 'bombers';"}
+	for _, p := range pieceOrder2 {
+		file, ok := found[p]
+		if !ok {
+			continue
+		}
+		if p == "share" {
+			lines = append(lines,
+				"import * as __shareModule from './"+file+"';",
+				"const __share = __shareModule.share ?? __shareModule.default;",
+				"if (!__share || typeof __share !== 'object' || Array.isArray(__share)) throw new Error("+
+					jstr(file+" must export an object named 'share' (or a default export), e.g. { sessions: ({ from, to, storage }) => [] }")+");",
+				"for (const __stream of Object.keys(__share)) {",
+				"  if (typeof __share[__stream] !== 'function') throw new Error("+
+					jstr(file+": every stream must be a function")+` + ' — "' + __stream + '" is not');`,
+				"}",
+			)
+			continue
+		}
+		lines = append(lines,
+			"import * as __"+p+"Module from './"+file+"';",
+			"const __"+p+" = __"+p+"Module."+p+" ?? __"+p+"Module.default;",
+			"if (typeof __"+p+" !== 'function') throw new Error("+jstr(file+" must export a function named '"+p+"' (or a default export)")+");",
+		)
+	}
+	lines = append(lines,
+		"export default defineApp({",
+		"  id: "+jstr(id)+",",
+		"  name: "+name+",",
+	)
+	if raw, ok := manifest["description"]; ok && jsTruthy(raw) {
+		d, err := jsStringify(raw)
+		if err != nil {
+			return "", refuse("the manifest's description is not JSON: " + err.Error())
+		}
+		lines = append(lines, "  description: "+d+",")
+	}
+	for _, p := range pieceOrder2 {
 		if _, ok := found[p]; ok {
 			lines = append(lines, "  "+p+": __"+p+",")
 		}

@@ -1,0 +1,12 @@
+{
+  "kind": "app",
+  "manifest": {
+    "id": "fixture-unknown-import",
+    "name": "Unknown Import Fixture",
+    "version": "1.0.0",
+    "requiresApp": "0.4.0"
+  },
+  "files": {
+    "screen.jsx": "import { chunk } from 'lodash';\n\nexport function screen() {\n  return <div>{chunk([1, 2, 3], 2).length}</div>;\n}\n"
+  }
+}

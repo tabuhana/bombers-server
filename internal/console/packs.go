@@ -64,19 +64,24 @@ func runUnpublishPack(ctx context.Context, c *Console, args []string) error {
 		return nil
 	}
 	id := args[0]
-	removed, err := packs.Delete(ctx, c.pool, id)
+	// Unpublish announces `removed` itself, inside its own transaction: this
+	// console has no notify hub, so the HTTP server's announce listener tells
+	// connected clients, and only a commit that really removed a row sends it.
+	removed, stageID, err := packs.Unpublish(ctx, c.pool, id)
 	if err != nil {
 		return err
 	}
-	if !removed {
+	if !removed && stageID == "" {
 		return fmt.Errorf("no pack %q is published", id)
 	}
-	if c.media != nil {
-		if err := c.media.RemovePrefix(ctx, packs.AssetKey(id, "")); err != nil {
-			fmt.Fprintf(c.out, "  (warning: could not remove stored assets: %v)\n", err)
-		}
+	// The rows are gone; the bytes (every set, a pending stage's included) are
+	// ours to clean up. Best effort and logged by the store.
+	packs.RemoveItemFiles(ctx, c.media, id)
+	if removed {
+		fmt.Fprintf(c.out, "  unpublished %s\n", id)
+	} else {
+		fmt.Fprintf(c.out, "  %s was not live; removed its unfinished publish\n", id)
 	}
-	fmt.Fprintf(c.out, "  unpublished %s\n", id)
 	return nil
 }
 
@@ -116,40 +121,33 @@ func runPublishPack(ctx context.Context, c *Console, args []string) error {
 		return err
 	}
 
-	// The bundle IS pack.json — the theme vars live inside it. Store it verbatim.
-	if err := packs.Upsert(ctx, c.pool, packs.Record{
-		ID: manifest.ID, Name: manifest.Name, Version: manifest.Version, Bundle: manifestRaw,
-	}); err != nil {
-		return err
-	}
-
-	if c.media == nil && len(assets) > 0 {
+	store := c.media
+	if store == nil && len(assets) > 0 {
 		return fmt.Errorf("this pack ships assets but no media store is configured")
 	}
-	if c.media != nil {
-		// Republishing replaces the whole asset set, so a removed sound stops
-		// being served rather than lingering.
-		if err := c.media.RemovePrefix(ctx, packs.AssetKey(manifest.ID, "")); err != nil {
-			fmt.Fprintf(c.out, "  (warning: could not clear old assets: %v)\n", err)
-		}
-	}
-
-	recorded := make([]packs.Asset, 0, len(assets))
+	staged := make([]packs.StagedFile, 0, len(assets))
 	var total int64
 	for _, a := range assets {
-		if err := c.media.PutObject(ctx, packs.AssetKey(manifest.ID, a.path), a.data, a.contentType); err != nil {
-			return fmt.Errorf("upload %s: %w", a.path, err)
-		}
-		recorded = append(recorded, packs.Asset{Path: a.path, ContentType: a.contentType, Size: int64(len(a.data))})
+		staged = append(staged, packs.StagedFile{Path: a.path, ContentType: a.contentType, Data: a.data})
 		total += int64(len(a.data))
 	}
-	if err := packs.ReplaceAssets(ctx, c.pool, manifest.ID, recorded); err != nil {
+
+	// The bundle IS pack.json — the theme vars live inside it. Stored verbatim.
+	// The staged publish in this one process: files are put into a set of their
+	// own and the last one commits and announces (through the commit's own
+	// transaction, so the HTTP server's listener pushes it though this console has
+	// no hub). Nothing half-published is ever live. The console's own per-file cap
+	// (packs.AssetLimit, which readPackAssets also enforces) is passed through.
+	if err := packs.PublishStaged(ctx, c.pool, store, packs.BundleInfo{
+		ID: manifest.ID, Name: manifest.Name, Version: manifest.Version,
+	}, manifestRaw, staged, packs.AssetLimit); err != nil {
 		return err
 	}
 
-	fmt.Fprintf(c.out, "  published %s (%s) %s\n", manifest.Name, manifest.ID, manifest.Version)
-	if len(recorded) > 0 {
-		fmt.Fprintf(c.out, "  %d file(s) — %s\n", len(recorded), humanBytes(total))
+	// PublishStaged returns nil only once the version is live.
+	fmt.Fprintf(c.out, "  published %s (%s) %s — live\n", manifest.Name, manifest.ID, manifest.Version)
+	if len(staged) > 0 {
+		fmt.Fprintf(c.out, "  %d file(s) — %s\n", len(staged), humanBytes(total))
 	}
 	return nil
 }

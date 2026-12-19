@@ -20,16 +20,20 @@ import (
 // Wiring is the NEWEST wiring this server builds: how a ready build links to the
 // Bombers that runs it. It changes only in a Bombers release, and a new wiring
 // needs a server release that knows how to build it.
-const Wiring = 1
+const Wiring = 2
 
 // builders maps each wiring this server can build to the function that builds it.
 //
-// ADDING WIRING 2 MEANS ADDING ITS BUILDER HERE, in a server release, and
-// raising Wiring above. A wiring leaves this table only deliberately: while a
-// client that speaks it is still in use, its stored copies are the only thing it
-// can run, and a rebuild after a compiler bump needs the builder.
+// Wiring 2 is the defineApp entry (the client's new compiler: screen, widget and
+// share only, no size lines). Wiring 1 is FROZEN at the 0.4.3 rules (defineNode,
+// tile/modal/commands/offers/node.js wired) and stays while 0.4.3 clients are
+// seen; users.SupportedWirings decides whether it is built. A wiring leaves this
+// table only deliberately: while a client that speaks it is still in use, its
+// stored copies are the only thing it can run, and a rebuild after a compiler
+// bump needs the builder.
 var builders = map[int]func(Kind, []byte, int, EngineTypeFunc) (Copy, error){
 	1: buildWiring1,
+	2: buildWiring2,
 }
 
 // Wirings lists every wiring this server has a builder for, ascending.

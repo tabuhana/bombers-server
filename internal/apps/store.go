@@ -13,9 +13,11 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/tabuhana/bombers-server/internal/announce"
 	"github.com/tabuhana/bombers-server/internal/logx"
 	"github.com/tabuhana/bombers-server/internal/media"
 	"github.com/tabuhana/bombers-server/internal/readycopy"
+	"github.com/tabuhana/bombers-server/internal/staging"
 	"github.com/tabuhana/bombers-server/internal/types"
 )
 
@@ -286,13 +288,18 @@ func partsJSON(c readycopy.Copy) ([]byte, error) {
 // transaction, and brings back a source an operator had freed: the new source is
 // the one the new copies were built from, so the two can never describe
 // different code.
+//
+// asset_set = NULL: this is the LEGACY publish (no staged_assets), whose files
+// are PUT afterwards into the flat layout apps/<id>/<path>, so that is what must
+// be served. A staged publish sets asset_set to its stage id instead
+// (commitUpsertSQL in staged.go).
 const upsertSQL = `
-INSERT INTO apps (id, name, version, bundle, contract, source_deleted_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, NULL, now())
+INSERT INTO apps (id, name, version, bundle, contract, source_deleted_at, updated_at, asset_set)
+VALUES ($1, $2, $3, $4, $5, NULL, now(), NULL)
 ON CONFLICT (id) DO UPDATE SET
   name = EXCLUDED.name, version = EXCLUDED.version,
   bundle = EXCLUDED.bundle, contract = EXCLUDED.contract,
-  source_deleted_at = NULL, updated_at = now()
+  source_deleted_at = NULL, updated_at = now(), asset_set = NULL
 `
 
 // PublishBuilt stores an already-validated, already-built bundle (publishes or
@@ -307,27 +314,62 @@ ON CONFLICT (id) DO UPDATE SET
 // operator takes it down by hand. Two tables, two ids, and the caller says
 // which store it is asking about.
 func PublishBuilt(ctx context.Context, pool *pgxpool.Pool, info BundleInfo, raw []byte, contract int, copies []readycopy.Copy) error {
+	_, err := PublishLegacy(ctx, pool, info, raw, contract, copies)
+	return err
+}
+
+// LegacyOld is what a legacy publish displaced, for the caller to remove from
+// storage once the publish has landed.
+type LegacyOld struct {
+	// Set is the asset_set the item pointed at before ("" when it was NULL).
+	Set string
+	// Stage is the pending stage this publish deleted ("" for none).
+	Stage string
+}
+
+// PublishLegacy is PublishBuilt, also reporting what it displaced. It is the
+// publish an old client makes (no staged_assets): live at once, no push (see the
+// handler for why). In the same transaction it points the item back at the flat
+// layout (asset_set = NULL, in upsertSQL) and deletes the app's pending stage, so
+// a stage from a newer client can never commit over this publish later.
+func PublishLegacy(ctx context.Context, pool *pgxpool.Pool, info BundleInfo, raw []byte, contract int, copies []readycopy.Copy) (LegacyOld, error) {
+	var old LegacyOld
 	tx, err := pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("publish %s: %w", info.ID, err)
+		return old, fmt.Errorf("publish %s: %w", info.ID, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	var oldSet *string
+	if err := tx.QueryRow(ctx, `SELECT asset_set FROM apps WHERE id = $1`, info.ID).Scan(&oldSet); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return old, fmt.Errorf("publish %s: read live set: %w", info.ID, err)
+	}
+	if oldSet != nil {
+		old.Set = *oldSet
+	}
+	if err := tx.QueryRow(ctx, deleteStageForAppSQL, info.ID).Scan(&old.Stage); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return old, fmt.Errorf("publish %s: clear pending stage: %w", info.ID, err)
+	}
+
 	if _, err := tx.Exec(ctx, upsertSQL, info.ID, info.Name, info.Version, raw, contract); err != nil {
-		return fmt.Errorf("publish %s: %w", info.ID, err)
+		return old, fmt.Errorf("publish %s: %w", info.ID, err)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM app_ready_copies WHERE app_id = $1`, info.ID); err != nil {
-		return fmt.Errorf("publish %s: clear copies: %w", info.ID, err)
+		return old, fmt.Errorf("publish %s: clear copies: %w", info.ID, err)
 	}
 	for _, c := range copies {
 		parts, err := partsJSON(c)
 		if err != nil {
-			return fmt.Errorf("publish %s: encode parts: %w", info.ID, err)
+			return old, fmt.Errorf("publish %s: encode parts: %w", info.ID, err)
 		}
 		if _, err := tx.Exec(ctx, insertCopySQL, info.ID, c.Wiring, c.Contract, c.Esbuild, c.Code, parts); err != nil {
-			return fmt.Errorf("publish %s: store copy (wiring %d): %w", info.ID, c.Wiring, err)
+			return old, fmt.Errorf("publish %s: store copy (wiring %d): %w", info.ID, c.Wiring, err)
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return LegacyOld{}, err
+	}
+	return old, nil
 }
 
 // RebuildStale builds the ready copies every app whose source is kept is missing
@@ -450,13 +492,41 @@ func storedEsbuilds(ctx context.Context, pool *pgxpool.Pool) (map[string]map[int
 	return out, rows.Err()
 }
 
-// Unpublish removes an app from the store. Reports whether it existed.
-func Unpublish(ctx context.Context, db dbExecutor, id string) (bool, error) {
-	tag, err := db.Exec(ctx, `DELETE FROM apps WHERE id = $1`, id)
+// Unpublish removes an app from the store, and its pending stage if it has one,
+// in ONE transaction. removed reports whether the app itself existed; stageID is
+// the pending stage that was deleted ("" for none), which can be set when
+// removed is false (a first publish that never finished).
+//
+// The `removed` push is sent from inside this transaction, so it is delivered
+// only if the delete really committed, and only when a row was removed (an
+// unpublish of nothing announces nothing).
+//
+// The caller removes the BYTES afterwards (RemoveItemFiles: the flat folder and
+// every set, the stage's included).
+func Unpublish(ctx context.Context, pool *pgxpool.Pool, id string) (removed bool, stageID string, err error) {
+	tx, err := pool.Begin(ctx)
 	if err != nil {
-		return false, fmt.Errorf("unpublish %s: %w", id, err)
+		return false, "", fmt.Errorf("unpublish %s: %w", id, err)
 	}
-	return tag.RowsAffected() > 0, nil
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := tx.QueryRow(ctx, deleteStageForAppSQL, id).Scan(&stageID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return false, "", fmt.Errorf("unpublish %s: delete stage: %w", id, err)
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM apps WHERE id = $1`, id)
+	if err != nil {
+		return false, "", fmt.Errorf("unpublish %s: %w", id, err)
+	}
+	removed = tag.RowsAffected() > 0
+	if removed {
+		if err := announce.StoreRemoved(ctx, tx, announce.StoreApp, id); err != nil {
+			return false, "", fmt.Errorf("unpublish %s: announce: %w", id, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, "", fmt.Errorf("unpublish %s: commit: %w", id, err)
+	}
+	return removed, stageID, nil
 }
 
 // ── admin data view ──────────────────────────────────────────────────────────
@@ -492,6 +562,12 @@ ORDER BY a.name
 
 // AdminItems lists every app with its sizes and what may be done to it.
 func AdminItems(ctx context.Context, db dbExecutor) ([]types.StoreItem, error) {
+	// Pending publishes, one query for every app (never one per app), read before
+	// the main query so its rows are closed before the next statement starts.
+	pending, err := pendingByApp(ctx, db)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := db.Query(ctx, adminItemsSQL, readycopy.Wiring)
 	if err != nil {
 		return nil, fmt.Errorf("list app items: %w", err)
@@ -512,7 +588,38 @@ func AdminItems(ctx context.Context, db dbExecutor) ([]types.StoreItem, error) {
 		it.ReadyStale = it.HasReady && storedStale(wiring, esb)
 		it.CanRebuild = !it.SourceDeleted
 		it.SourceDeletable = true
+		it.Pending = pending[it.ID]
 		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// pendingSQL: each open stage with how many of its declared files have arrived.
+const pendingSQL = `
+SELECT s.app_id, s.version, s.created_at,
+       count(a.path) FILTER (WHERE a.received_at IS NOT NULL)::int,
+       count(a.path)::int
+FROM app_stages s
+LEFT JOIN app_stage_assets a ON a.stage_id = s.stage_id
+GROUP BY s.stage_id
+`
+
+// pendingByApp maps app id to its pending publish, so a publish that stopped
+// halfway is visible in the admin view and not silent.
+func pendingByApp(ctx context.Context, db dbExecutor) (map[string]*types.PendingPublish, error) {
+	rows, err := db.Query(ctx, pendingSQL)
+	if err != nil {
+		return nil, fmt.Errorf("list pending publishes: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]*types.PendingPublish{}
+	for rows.Next() {
+		var id string
+		p := &types.PendingPublish{}
+		if err := rows.Scan(&id, &p.Version, &p.CreatedAt, &p.Received, &p.Declared); err != nil {
+			return nil, fmt.Errorf("scan pending publish: %w", err)
+		}
+		out[id] = p
 	}
 	return out, rows.Err()
 }
@@ -581,27 +688,31 @@ func DeleteSource(ctx context.Context, db dbExecutor, id string) (freed int64, e
 
 // RemoveWithFreed unpublishes an app and its stored art, reporting the bytes
 // that went (source + ready copy + asset bytes, measured BEFORE deleting).
-// Idempotent like Unpublish: removed is false when nothing was there.
-func RemoveWithFreed(ctx context.Context, db dbExecutor, storage media.Store, id string) (removed bool, freed int64, err error) {
-	err = db.QueryRow(ctx, `
+// Idempotent like Unpublish: removed is false when nothing was there. A pending
+// stage goes with the app (rows and bytes); its bytes count toward freed only for
+// the files that had really arrived (received_at set), since those are what is in
+// storage.
+func RemoveWithFreed(ctx context.Context, pool *pgxpool.Pool, storage media.Store, id string) (removed bool, freed int64, err error) {
+	err = pool.QueryRow(ctx, `
 SELECT (CASE WHEN a.source_deleted_at IS NULL THEN octet_length(a.bundle::text) ELSE 0 END)::bigint
      + COALESCE((SELECT SUM(octet_length(code)) FROM app_ready_copies WHERE app_id = a.id), 0)::bigint
      + COALESCE((SELECT SUM(size_bytes) FROM app_assets WHERE app_id = a.id), 0)::bigint
+     + COALESCE((SELECT SUM(sa.size) FROM app_stage_assets sa JOIN app_stages st ON st.stage_id = sa.stage_id
+                 WHERE st.app_id = a.id AND sa.received_at IS NOT NULL), 0)::bigint
 FROM apps a WHERE a.id = $1`, id).Scan(&freed)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, 0, nil
+		freed = 0 // no live app; a lone pending stage is still removed below
+		err = nil
 	}
 	if err != nil {
 		return false, 0, fmt.Errorf("measure app %s: %w", id, err)
 	}
-	removed, err = Unpublish(ctx, db, id)
+	removed, stageID, err := Unpublish(ctx, pool, id)
 	if err != nil {
 		return false, 0, err
 	}
-	if removed && storage != nil {
-		if err := storage.RemovePrefix(ctx, AssetKey(id, "")); err != nil {
-			logx.Error("apps: remove assets %s: %v", id, err)
-		}
+	if removed || stageID != "" {
+		RemoveItemFiles(ctx, storage, id)
 	}
 	if !removed {
 		freed = 0
@@ -764,23 +875,37 @@ func ListAssets(ctx context.Context, db dbExecutor, appID string) ([]Asset, erro
 	return assets, rows.Err()
 }
 
+// getAssetSQL joins the app so one query yields both the asset row and the file
+// set the app's files live in (NULL = the flat layout).
 const getAssetSQL = `
-SELECT content_type, size_bytes
-FROM app_assets
-WHERE app_id = $1 AND path = $2
+SELECT s.content_type, s.size_bytes, a.asset_set
+FROM app_assets s
+JOIN apps a ON a.id = s.app_id
+WHERE s.app_id = $1 AND s.path = $2
 `
 
-// GetAsset returns one asset's metadata; the bytes come from object storage.
-func GetAsset(ctx context.Context, db dbExecutor, appID, path string) (*Asset, error) {
+// GetAsset returns one asset's metadata and the app's asset_set (nil = the flat
+// layout); the bytes come from object storage under ObjectKey(appID, set, path).
+func GetAsset(ctx context.Context, db dbExecutor, appID, path string) (*Asset, *string, error) {
 	a := Asset{Path: path}
-	err := db.QueryRow(ctx, getAssetSQL, appID, path).Scan(&a.ContentType, &a.Size)
+	var set *string
+	err := db.QueryRow(ctx, getAssetSQL, appID, path).Scan(&a.ContentType, &a.Size, &set)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
+		return nil, nil, ErrNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("get asset: %w", err)
+		return nil, nil, fmt.Errorf("get asset: %w", err)
 	}
-	return &a, nil
+	return &a, set, nil
+}
+
+// ObjectKey is where an asset's bytes are read from: the item's file set when it
+// has one, else the flat layout every item had before staged publishes.
+func ObjectKey(appID string, set *string, path string) string {
+	if set != nil {
+		return staging.SetKey(storeWord, appID, *set, path)
+	}
+	return AssetKey(appID, path)
 }
 
 // ErrNotFound is returned for an asset this app does not ship. The BUNDLE

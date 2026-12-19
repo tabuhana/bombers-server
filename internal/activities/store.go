@@ -20,9 +20,11 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/tabuhana/bombers-server/internal/announce"
 	"github.com/tabuhana/bombers-server/internal/logx"
 	"github.com/tabuhana/bombers-server/internal/media"
 	"github.com/tabuhana/bombers-server/internal/readycopy"
+	"github.com/tabuhana/bombers-server/internal/staging"
 	"github.com/tabuhana/bombers-server/internal/types"
 )
 
@@ -113,16 +115,22 @@ func ValidAssetPath(p string) bool {
 
 // A REPUBLISH REPLACES THE SOURCE AND EVERY READY COPY TOGETHER and brings back
 // a source an operator had freed: the new copies were built from the new source.
+//
+// asset_set = NULL: this is the LEGACY publish (no staged_assets), whose files
+// are PUT afterwards into the flat layout activities/<id>/<path>, so that is what
+// must be served. A staged publish sets asset_set to its stage id instead
+// (commitUpsertSQL in staged.go).
 const upsertSQL = `
-INSERT INTO activities (id, name, version, bundle, contract, source_deleted_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, NULL, NOW())
+INSERT INTO activities (id, name, version, bundle, contract, source_deleted_at, updated_at, asset_set)
+VALUES ($1, $2, $3, $4, $5, NULL, NOW(), NULL)
 ON CONFLICT (id) DO UPDATE SET
   name              = EXCLUDED.name,
   version           = EXCLUDED.version,
   bundle            = EXCLUDED.bundle,
   contract          = EXCLUDED.contract,
   source_deleted_at = NULL,
-  updated_at        = NOW()
+  updated_at        = NOW(),
+  asset_set         = NULL
 `
 
 const insertCopySQL = `
@@ -140,13 +148,37 @@ func partsJSON(c readycopy.Copy) ([]byte, error) {
 	return json.Marshal(c.Parts)
 }
 
-// Upsert publishes (or republishes) an activity, with the ready copies it was
+// Upsert is the LEGACY publish without the report of what it displaced: live at
+// once, no push, the item pointed back at the flat layout and its pending stage
+// dropped (see PublishLegacy). A caller that can remove bytes uses PublishLegacy
+// and removes what it reports; one that cannot leaves them for the sweep.
+func Upsert(ctx context.Context, pool *pgxpool.Pool, rec Record) error {
+	_, err := PublishLegacy(ctx, pool, rec)
+	return err
+}
+
+// LegacyOld is what a legacy publish displaced, for the caller to remove from
+// storage once the publish has landed.
+type LegacyOld struct {
+	// Set is the asset_set the game pointed at before ("" when it was NULL).
+	Set string
+	// Stage is the pending stage this publish deleted ("" for none).
+	Stage string
+}
+
+// PublishLegacy publishes (or republishes) a game, with the ready copies it was
 // built into (rec.Copies, one per wiring) and the contract its publisher sent.
 // The game's copy rows are REPLACED (deleted, then inserted) in the same
 // transaction as the bundle write.
-func Upsert(ctx context.Context, pool *pgxpool.Pool, rec Record) error {
+//
+// It is the publish an old client makes (no staged_assets): live at once, and it
+// ANNOUNCES NOTHING. In the same transaction it points the game back at the flat
+// layout (asset_set = NULL, in upsertSQL) and deletes the game's pending stage,
+// so a stage from a newer client can never commit over this publish later.
+func PublishLegacy(ctx context.Context, pool *pgxpool.Pool, rec Record) (LegacyOld, error) {
+	var old LegacyOld
 	if len(rec.Bundle) > maxBundleBytes {
-		return fmt.Errorf("bundle is %d bytes; the limit is %d", len(rec.Bundle), maxBundleBytes)
+		return old, fmt.Errorf("bundle is %d bytes; the limit is %d", len(rec.Bundle), maxBundleBytes)
 	}
 	contract := rec.Contract
 	if contract < 1 {
@@ -154,25 +186,40 @@ func Upsert(ctx context.Context, pool *pgxpool.Pool, rec Record) error {
 	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("publish activity: %w", err)
+		return old, fmt.Errorf("publish activity: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	var oldSet *string
+	if err := tx.QueryRow(ctx, `SELECT asset_set FROM activities WHERE id = $1`, rec.ID).Scan(&oldSet); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return old, fmt.Errorf("publish activity: read live set: %w", err)
+	}
+	if oldSet != nil {
+		old.Set = *oldSet
+	}
+	if err := tx.QueryRow(ctx, deleteStageForActivitySQL, rec.ID).Scan(&old.Stage); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return old, fmt.Errorf("publish activity: clear pending stage: %w", err)
+	}
+
 	if _, err := tx.Exec(ctx, upsertSQL, rec.ID, rec.Name, rec.Version, rec.Bundle, contract); err != nil {
-		return fmt.Errorf("publish activity: %w", err)
+		return old, fmt.Errorf("publish activity: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM activity_ready_copies WHERE activity_id = $1`, rec.ID); err != nil {
-		return fmt.Errorf("publish activity: clear copies: %w", err)
+		return old, fmt.Errorf("publish activity: clear copies: %w", err)
 	}
 	for _, c := range rec.Copies {
 		parts, err := partsJSON(c)
 		if err != nil {
-			return fmt.Errorf("publish activity: encode parts: %w", err)
+			return old, fmt.Errorf("publish activity: encode parts: %w", err)
 		}
 		if _, err := tx.Exec(ctx, insertCopySQL, rec.ID, c.Wiring, c.Contract, c.Esbuild, c.Code, parts); err != nil {
-			return fmt.Errorf("publish activity: store copy (wiring %d): %w", c.Wiring, err)
+			return old, fmt.Errorf("publish activity: store copy (wiring %d): %w", c.Wiring, err)
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return LegacyOld{}, err
+	}
+	return old, nil
 }
 
 // ReadyCopy returns the game's version and its copy of one wiring as the wire
@@ -223,14 +270,42 @@ func MarshalCopy(c readycopy.Copy) (json.RawMessage, error) {
 
 const deleteSQL = `DELETE FROM activities WHERE id = $1`
 
-// Delete unpublishes an activity. Its asset ROWS cascade; the caller removes the
-// stored bytes.
-func Delete(ctx context.Context, pool *pgxpool.Pool, id string) (bool, error) {
-	tag, err := pool.Exec(ctx, deleteSQL, id)
+// Unpublish removes a game from the store, and its pending stage if it has one,
+// in ONE transaction. removed reports whether the game itself existed; stageID is
+// the pending stage that was deleted ("" for none), which can be set when
+// removed is false (a first publish that never finished). The game's asset ROWS
+// cascade.
+//
+// The `removed` push is sent from inside this transaction, so it is delivered
+// only if the delete really committed, and only when a row was removed (an
+// unpublish of nothing announces nothing).
+//
+// The caller removes the BYTES afterwards (RemoveItemFiles: the flat folder and
+// every set, the stage's included).
+func Unpublish(ctx context.Context, pool *pgxpool.Pool, id string) (removed bool, stageID string, err error) {
+	tx, err := pool.Begin(ctx)
 	if err != nil {
-		return false, fmt.Errorf("unpublish activity: %w", err)
+		return false, "", fmt.Errorf("unpublish %s: %w", id, err)
 	}
-	return tag.RowsAffected() > 0, nil
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := tx.QueryRow(ctx, deleteStageForActivitySQL, id).Scan(&stageID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return false, "", fmt.Errorf("unpublish %s: delete stage: %w", id, err)
+	}
+	tag, err := tx.Exec(ctx, deleteSQL, id)
+	if err != nil {
+		return false, "", fmt.Errorf("unpublish %s: %w", id, err)
+	}
+	removed = tag.RowsAffected() > 0
+	if removed {
+		if err := announce.StoreRemoved(ctx, tx, announce.StoreGame, id); err != nil {
+			return false, "", fmt.Errorf("unpublish %s: announce: %w", id, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, "", fmt.Errorf("unpublish %s: commit: %w", id, err)
+	}
+	return removed, stageID, nil
 }
 
 const listSQL = `SELECT id, name, version, bundle, contract FROM activities ORDER BY name`
@@ -421,6 +496,12 @@ ORDER BY a.name
 
 // AdminItems lists every game with its sizes and what may be done to it.
 func AdminItems(ctx context.Context, pool *pgxpool.Pool) ([]types.StoreItem, error) {
+	// Pending publishes, one query for every game (never one per game), read before
+	// the main query so its rows are closed before the next statement starts.
+	pending, err := pendingByActivity(ctx, pool)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := pool.Query(ctx, adminItemsSQL, readycopy.Wiring)
 	if err != nil {
 		return nil, fmt.Errorf("list game items: %w", err)
@@ -441,6 +522,7 @@ func AdminItems(ctx context.Context, pool *pgxpool.Pool) ([]types.StoreItem, err
 		it.ReadyStale = it.HasReady && storedStale(wiring, esb)
 		it.CanRebuild = !it.SourceDeleted
 		it.SourceDeletable = true
+		it.Pending = pending[it.ID]
 		out = append(out, it)
 	}
 	return out, rows.Err()
@@ -508,27 +590,31 @@ func DeleteSource(ctx context.Context, pool *pgxpool.Pool, id string) (freed int
 
 // RemoveWithFreed unpublishes a game and its stored art, reporting the bytes
 // that went (source + ready copy + asset bytes, measured BEFORE deleting).
-// Idempotent like Delete: removed is false when nothing was there.
+// Idempotent like Unpublish: removed is false when nothing was there. A pending
+// stage goes with the game (rows and bytes); its bytes count toward freed only
+// for the files that had really arrived (received_at set), since those are what
+// is in storage.
 func RemoveWithFreed(ctx context.Context, pool *pgxpool.Pool, storage media.Store, id string) (removed bool, freed int64, err error) {
 	err = pool.QueryRow(ctx, `
 SELECT (CASE WHEN a.source_deleted_at IS NULL THEN octet_length(a.bundle::text) ELSE 0 END)::bigint
      + COALESCE((SELECT SUM(octet_length(code)) FROM activity_ready_copies WHERE activity_id = a.id), 0)::bigint
      + COALESCE((SELECT SUM(size_bytes) FROM activity_assets WHERE activity_id = a.id), 0)::bigint
+     + COALESCE((SELECT SUM(sa.size) FROM activity_stage_assets sa JOIN activity_stages st ON st.stage_id = sa.stage_id
+                 WHERE st.activity_id = a.id AND sa.received_at IS NOT NULL), 0)::bigint
 FROM activities a WHERE a.id = $1`, id).Scan(&freed)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, 0, nil
+		freed = 0 // no live game; a lone pending stage is still removed below
+		err = nil
 	}
 	if err != nil {
 		return false, 0, fmt.Errorf("measure game %s: %w", id, err)
 	}
-	removed, err = Delete(ctx, pool, id)
+	removed, stageID, err := Unpublish(ctx, pool, id)
 	if err != nil {
 		return false, 0, err
 	}
-	if removed && storage != nil {
-		if err := storage.RemovePrefix(ctx, AssetKey(id, "")); err != nil {
-			logx.Error("activities: remove assets %s: %v", id, err)
-		}
+	if removed || stageID != "" {
+		RemoveItemFiles(ctx, storage, id)
 	}
 	if !removed {
 		freed = 0
@@ -594,21 +680,35 @@ func ListAssets(ctx context.Context, pool *pgxpool.Pool, activityID string) ([]A
 	return assets, rows.Err()
 }
 
+// getAssetSQL joins the game so one query yields both the asset row and the file
+// set the game's files live in (NULL = the flat layout).
 const getAssetSQL = `
-SELECT content_type, size_bytes
-FROM activity_assets
-WHERE activity_id = $1 AND path = $2
+SELECT s.content_type, s.size_bytes, a.asset_set
+FROM activity_assets s
+JOIN activities a ON a.id = s.activity_id
+WHERE s.activity_id = $1 AND s.path = $2
 `
 
-// GetAsset returns one asset's metadata (the bytes come from object storage).
-func GetAsset(ctx context.Context, pool *pgxpool.Pool, activityID, path string) (*Asset, error) {
+// GetAsset returns one asset's metadata and the game's asset_set (nil = the flat
+// layout); the bytes come from object storage under ObjectKey(id, set, path).
+func GetAsset(ctx context.Context, pool *pgxpool.Pool, activityID, path string) (*Asset, *string, error) {
 	a := Asset{Path: path}
-	err := pool.QueryRow(ctx, getAssetSQL, activityID, path).Scan(&a.ContentType, &a.Size)
+	var set *string
+	err := pool.QueryRow(ctx, getAssetSQL, activityID, path).Scan(&a.ContentType, &a.Size, &set)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
+		return nil, nil, ErrNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("get asset: %w", err)
+		return nil, nil, fmt.Errorf("get asset: %w", err)
 	}
-	return &a, nil
+	return &a, set, nil
+}
+
+// ObjectKey is where an asset's bytes are read from: the game's file set when it
+// has one, else the flat layout every game had before staged publishes.
+func ObjectKey(activityID string, set *string, path string) string {
+	if set != nil {
+		return staging.SetKey(storeWord, activityID, *set, path)
+	}
+	return AssetKey(activityID, path)
 }

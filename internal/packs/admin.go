@@ -8,7 +8,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/tabuhana/bombers-server/internal/logx"
 	"github.com/tabuhana/bombers-server/internal/media"
 	"github.com/tabuhana/bombers-server/internal/types"
 )
@@ -43,6 +42,12 @@ func adminKind(packKindValue string) string {
 
 // AdminItems lists every pack with its sizes.
 func AdminItems(ctx context.Context, pool *pgxpool.Pool) ([]types.StoreItem, error) {
+	// Pending publishes, one query for every pack (never one per pack), read before
+	// the main query so its rows are closed before the next statement starts.
+	pending, err := pendingByPack(ctx, pool)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := pool.Query(ctx, adminItemsSQL)
 	if err != nil {
 		return nil, fmt.Errorf("list pack items: %w", err)
@@ -56,7 +61,38 @@ func AdminItems(ctx context.Context, pool *pgxpool.Pool) ([]types.StoreItem, err
 			return nil, fmt.Errorf("scan pack item: %w", err)
 		}
 		it.Kind = adminKind(packKind(readManifest(bundle), it.AssetCount))
+		it.Pending = pending[it.ID]
 		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// pendingSQL: each open stage with how many of its declared files have arrived.
+const pendingSQL = `
+SELECT s.pack_id, s.version, s.created_at,
+       count(a.path) FILTER (WHERE a.received_at IS NOT NULL)::int,
+       count(a.path)::int
+FROM pack_stages s
+LEFT JOIN pack_stage_assets a ON a.stage_id = s.stage_id
+GROUP BY s.stage_id
+`
+
+// pendingByPack maps pack id to its pending publish, so a publish that stopped
+// halfway is visible in the admin view and not silent.
+func pendingByPack(ctx context.Context, db dbExecutor) (map[string]*types.PendingPublish, error) {
+	rows, err := db.Query(ctx, pendingSQL)
+	if err != nil {
+		return nil, fmt.Errorf("list pending publishes: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]*types.PendingPublish{}
+	for rows.Next() {
+		var id string
+		p := &types.PendingPublish{}
+		if err := rows.Scan(&id, &p.Version, &p.CreatedAt, &p.Received, &p.Declared); err != nil {
+			return nil, fmt.Errorf("scan pending publish: %w", err)
+		}
+		out[id] = p
 	}
 	return out, rows.Err()
 }
@@ -66,14 +102,20 @@ func AdminItems(ctx context.Context, pool *pgxpool.Pool) ([]types.StoreItem, err
 // kind the caller is acting on, "themes" or "sounds": a pack of the other kind
 // reads as not found (removed false, freed 0), so a themes entry never removes a
 // sound pack. It reuses Delete and the same asset prefix removal the handler
-// does, and is idempotent.
+// does, and is idempotent. A pending stage goes with the pack (rows and bytes);
+// its bytes count toward freed only for the files that had really arrived
+// (received_at set), since those are what is in storage. A pack with no live row
+// reads as not found, so a lone pending stage is left to the sweep (the admin
+// view only lists live packs, so nothing can name one).
 func RemoveWithFreed(ctx context.Context, pool *pgxpool.Pool, storage media.Store, kind, id string) (removed bool, freed int64, err error) {
 	var bundle []byte
 	var sourceBytes, assetBytes int64
 	var assetCount int
 	err = pool.QueryRow(ctx, `
 SELECT p.bundle, octet_length(p.bundle::text)::bigint,
-       COALESCE((SELECT SUM(size_bytes) FROM pack_assets WHERE pack_id = p.id), 0)::bigint,
+       COALESCE((SELECT SUM(size_bytes) FROM pack_assets WHERE pack_id = p.id), 0)::bigint
+     + COALESCE((SELECT SUM(sa.size) FROM pack_stage_assets sa JOIN pack_stages st ON st.stage_id = sa.stage_id
+                 WHERE st.pack_id = p.id AND sa.received_at IS NOT NULL), 0)::bigint,
        (SELECT COUNT(*) FROM pack_assets WHERE pack_id = p.id)::int
 FROM packs p WHERE p.id = $1`, id).Scan(&bundle, &sourceBytes, &assetBytes, &assetCount)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -85,17 +127,16 @@ FROM packs p WHERE p.id = $1`, id).Scan(&bundle, &sourceBytes, &assetBytes, &ass
 	if adminKind(packKind(readManifest(bundle), assetCount)) != kind {
 		return false, 0, nil
 	}
-	removed, err = Delete(ctx, pool, id)
+	removed, stageID, err := Unpublish(ctx, pool, id)
 	if err != nil {
 		return false, 0, err
 	}
+	// The flat folder and every set, the pending stage's included.
+	if removed || stageID != "" {
+		RemoveItemFiles(ctx, storage, id)
+	}
 	if !removed {
 		return false, 0, nil
-	}
-	if storage != nil {
-		if err := storage.RemovePrefix(ctx, AssetKey(id, "")); err != nil {
-			logx.Error("packs: remove assets %s: %v", id, err)
-		}
 	}
 	return true, sourceBytes + assetBytes, nil
 }

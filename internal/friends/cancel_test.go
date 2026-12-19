@@ -129,8 +129,8 @@ func TestCancelRequestRemovesMyPendingRequestAndNudgesThem(t *testing.T) {
 	if len(db.rows) != 0 {
 		t.Errorf("the pending row is still there: %+v", db.rows)
 	}
-	if len(*nudged) != 1 || (*nudged)[0] != them {
-		t.Errorf("nudged %v, want exactly the addressee [%s]", *nudged, them)
+	if len(*nudged) != 2 || (*nudged)[0] != them || (*nudged)[1] != me {
+		t.Errorf("nudged %v, want the addressee then the actor [%s %s]", *nudged, them, me)
 	}
 }
 
@@ -143,7 +143,8 @@ func TestCancelRequestWorksWhicheverWayThePairSorts(t *testing.T) {
 	if rec := cancel(t, h, me); rec.Code != http.StatusNoContent {
 		t.Fatalf("status = %d, want 204 (body %q)", rec.Code, rec.Body.String())
 	}
-	if len(db.rows) != 0 || len(*nudged) != 1 || (*nudged)[0] != me {
+	// Here the caller is `them` and the addressee is `me`: addressee, then actor.
+	if len(db.rows) != 0 || len(*nudged) != 2 || (*nudged)[0] != me || (*nudged)[1] != them {
 		t.Errorf("rows %+v, nudged %v", db.rows, *nudged)
 	}
 }
@@ -197,8 +198,8 @@ func TestCancelRequestTwiceIs404TheSecondTime(t *testing.T) {
 	if rec.Code != http.StatusNotFound || errorCode(t, rec) != errNoPendingRequest {
 		t.Fatalf("second cancel: %d %q, want 404 %q", rec.Code, rec.Body.String(), errNoPendingRequest)
 	}
-	if len(*nudged) != 1 {
-		t.Errorf("nudged %v, want one nudge for the one cancel that landed", *nudged)
+	if len(*nudged) != 2 {
+		t.Errorf("nudged %v, want two nudges (addressee, actor) for the one cancel that landed", *nudged)
 	}
 }
 

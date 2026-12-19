@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 	"github.com/tabuhana/bombers-server/internal/activities"
 	"github.com/tabuhana/bombers-server/internal/admin"
 	"github.com/tabuhana/bombers-server/internal/adminapi"
+	"github.com/tabuhana/bombers-server/internal/announce"
 	"github.com/tabuhana/bombers-server/internal/apitokens"
 	"github.com/tabuhana/bombers-server/internal/apps"
 	"github.com/tabuhana/bombers-server/internal/auth"
@@ -232,6 +234,12 @@ type app struct {
 	startedAt time.Time
 	host      string
 	port      string
+
+	// The announce listener's context and its finished signal. shutdown cancels
+	// the first and waits on the second BEFORE the pool closes: the listener holds
+	// a connection hijacked out of the pool and its loop acquires from it.
+	announceCancel context.CancelFunc
+	announceDone   chan struct{}
 }
 
 // buildAndServe layers any local self-host config UNDER the environment (a
@@ -432,6 +440,11 @@ func buildAndServe() (*app, error) {
 		notifyHub.SendMany(viewerIDs, notify.KindProfile, map[string]string{"from": ownerID})
 	}
 	profilesHandler := profiles.NewHandler(pool, profileNudge)
+	// An about-card written or deleted: the one `about` frame names who wrote it,
+	// and profiles decides who is told (aboutRecipients), not the hub.
+	profilesHandler.SetAboutNotify(func(userIDs []string, fromID string) {
+		notifyHub.SendMany(userIDs, notify.KindAbout, map[string]string{"from": fromID})
+	})
 	// A direct message carries its content to both people in the conversation
 	// (see the notify package for why this kind alone does), so messaging is
 	// handed the hub's fan-out as it is, and the media store, where a picture's bytes
@@ -825,6 +838,26 @@ func buildAndServe() (*app, error) {
 	defer stopReaper()
 	roomsHandler.StartReaper(reaperCtx)
 
+	// The announce listener. A release or a store change happens in this HTTP
+	// server AND in the standalone console process, which has no hub, so both go
+	// out through Postgres NOTIFY and this one listener turns what it hears into a
+	// frame for every connected socket. The payload is the frame's raw `d`; a
+	// json.RawMessage marshals verbatim, so Broadcast sends it as it came. After a
+	// reconnect a notification may have gone out unheard, so every socket gets a
+	// `dropped` for the two kinds and re-reads. Started here, after every early
+	// return above, so no failed start leaves it running; it has its own context
+	// because shutdown must stop it BEFORE the pool closes.
+	announceCtx, announceCancel := context.WithCancel(context.Background())
+	announceDone := make(chan struct{})
+	go func() {
+		defer close(announceDone)
+		announce.Listen(announceCtx, pool, func(kind string, data json.RawMessage) {
+			notifyHub.Broadcast(kind, data)
+		}, func() {
+			notifyHub.MarkLost(notify.KindRelease, notify.KindStore)
+		})
+	}()
+
 	// The connection half of the Quick class; Transfer and Live move these per route.
 	srv := &http.Server{
 		Addr:              cfg.Host + ":" + cfg.Port,
@@ -875,9 +908,30 @@ func buildAndServe() (*app, error) {
 			logx.Warn("ready copies: games rebuild stopped: %v", err)
 		}
 		logx.Info("ready copies: games built %d, failed %d", built, failed)
+
+		// THE STORE SWEEP: a publish that stopped halfway leaves a stage and its
+		// files, and a removal that failed after its commit leaves files nothing
+		// points at; only the sweep removes them. A failure is a logged line, never
+		// fatal, and the next boot (or the next publish) tries again.
+		if err := apps.Sweep(rebuildCtx, pool, storage); err != nil {
+			logx.Warn("store sweep: apps: %v", err)
+		}
+		if err := activities.Sweep(rebuildCtx, pool, storage); err != nil {
+			logx.Warn("store sweep: games: %v", err)
+		}
+		if err := engines.Sweep(rebuildCtx, pool, storage); err != nil {
+			logx.Warn("store sweep: engines: %v", err)
+		}
+		if err := packs.Sweep(rebuildCtx, pool, storage); err != nil {
+			logx.Warn("store sweep: packs: %v", err)
+		}
+		logx.Info("store sweep ran")
 	}()
 
-	return &app{srv: srv, pool: pool, storage: storage, epg: epg, startedAt: startedAt, host: cfg.Host, port: cfg.Port}, nil
+	return &app{
+		srv: srv, pool: pool, storage: storage, epg: epg, startedAt: startedAt, host: cfg.Host, port: cfg.Port,
+		announceCancel: announceCancel, announceDone: announceDone,
+	}, nil
 }
 
 // shutdown performs the graceful teardown in the fixed order the server has
@@ -891,6 +945,14 @@ func (a *app) shutdown() {
 		logx.Error("graceful shutdown: %v", err)
 	}
 	logx.Info("server stopped")
+
+	// Stop the announce listener and wait for it to return BEFORE the pool closes,
+	// so its connection is closed and nothing races the pool's Close. Bounded: its
+	// own close of the hijacked connection has a 5s limit.
+	if a.announceCancel != nil {
+		a.announceCancel()
+		<-a.announceDone
+	}
 
 	a.pool.Close()
 

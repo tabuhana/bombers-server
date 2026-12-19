@@ -171,7 +171,7 @@ func (h *Handler) UpsertMyAbout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	saved, err := upsertAbout(r.Context(), h.pool, &aboutRecord{
+	saved, oldVis, err := upsertAbout(r.Context(), h.pool, &aboutRecord{
 		AuthorID:   authedID,
 		SubjectID:  subjectID,
 		Content:    content,
@@ -182,7 +182,30 @@ func (h *Handler) UpsertMyAbout(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, "could not save about-card")
 		return
 	}
+	h.pushAbout(r.Context(), authedID, subjectID, oldVis, &saved.Visibility)
 	httpx.WriteJSON(w, http.StatusOK, toAboutResponse(saved))
+}
+
+// pushAbout tells the right people an about-card changed. Only after the write
+// succeeded, and best-effort: a failed friendship query is logged and the author
+// alone is told, never the request failed. The friendship is only asked about
+// when the subject could hear at all (the card was or is "subject"), so a
+// private card costs no extra query.
+func (h *Handler) pushAbout(ctx context.Context, authorID, subjectID string, oldVis, newVis *string) {
+	if h.aboutNotify == nil {
+		return
+	}
+	friends := false
+	if (oldVis != nil && *oldVis == AboutVisibilitySubject) ||
+		(newVis != nil && *newVis == AboutVisibilitySubject) {
+		var err error
+		friends, err = areFriends(ctx, h.pool, authorID, subjectID)
+		if err != nil {
+			logx.Error("profiles: about push friendship: %v", err)
+			friends = false
+		}
+	}
+	h.aboutNotify(aboutRecipients(authorID, subjectID, oldVis, newVis, friends), authorID)
 }
 
 // DeleteMyAbout removes the authed user's about-card for one subject. Idempotent
@@ -200,10 +223,14 @@ func (h *Handler) DeleteMyAbout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := deleteAbout(r.Context(), h.pool, authedID, subjectID); err != nil {
+	deletedVis, deleted, err := deleteAbout(r.Context(), h.pool, authedID, subjectID)
+	if err != nil {
 		logx.Error("profiles: delete about: %v", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "could not delete about-card")
 		return
+	}
+	if deleted {
+		h.pushAbout(r.Context(), authedID, subjectID, &deletedVis, nil)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

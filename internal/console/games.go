@@ -108,20 +108,24 @@ func runUnpublishGame(ctx context.Context, c *Console, args []string) error {
 		return nil
 	}
 	id := args[0]
-	removed, err := activities.Delete(ctx, c.pool, id)
+	// Unpublish announces `removed` itself, from inside its own transaction: this
+	// console has no notify hub, so the HTTP server's announce listener is what
+	// tells connected clients, and only a commit that really removed a row sends it.
+	removed, stageID, err := activities.Unpublish(ctx, c.pool, id)
 	if err != nil {
 		return err
 	}
-	if !removed {
+	if !removed && stageID == "" {
 		return fmt.Errorf("no game %q is published", id)
 	}
-	// The asset ROWS cascade with the activity; the bytes are ours to clean up.
-	if c.media != nil {
-		if err := c.media.RemovePrefix(ctx, activities.AssetKey(id, "")); err != nil {
-			fmt.Fprintf(c.out, "  (warning: could not remove stored assets: %v)\n", err)
-		}
+	// The rows are gone; the bytes (the flat folder and every set, a pending
+	// stage's included) are ours to clean up. Best effort and logged by the store.
+	activities.RemoveItemFiles(ctx, c.media, id)
+	if removed {
+		fmt.Fprintf(c.out, "  unpublished %s\n", id)
+	} else {
+		fmt.Fprintf(c.out, "  %s was not live; removed its unfinished publish\n", id)
 	}
-	fmt.Fprintf(c.out, "  unpublished %s\n", id)
 	return nil
 }
 
@@ -212,43 +216,35 @@ func runPublishGame(ctx context.Context, c *Console, args []string) error {
 		return fmt.Errorf("build %s: %w", manifest.ID, err)
 	}
 
-	if err := activities.Upsert(ctx, c.pool, activities.Record{
-		ID: manifest.ID, Name: manifest.Name, Version: manifest.Version, Bundle: bundle,
-		Contract: contract, Copies: copies,
-	}); err != nil {
-		return err
-	}
-
-	// Republishing replaces the whole asset folder, so a file removed from the
-	// game stops being served rather than lingering forever.
-	if len(assets) > 0 || c.media != nil {
-		if c.media == nil {
-			return fmt.Errorf("this game ships assets but no media store is configured")
-		}
-		if err := c.media.RemovePrefix(ctx, activities.AssetKey(manifest.ID, "")); err != nil {
-			fmt.Fprintf(c.out, "  (warning: could not clear old assets: %v)\n", err)
-		}
-	}
-
-	recorded := make([]activities.Asset, 0, len(assets))
+	// The staged publish, in this one process: the files are declared, put into a
+	// set of their own and received, and the last one commits the version and
+	// announces it (through the commit's own transaction, so the HTTP server's
+	// listener pushes it though this console has no hub). A stop part-way leaves a
+	// pending stage nothing serves, which a later sweep removes; the live version
+	// is never half replaced. The console's own per-file cap is passed through, so
+	// it is not lowered to the HTTP path's.
+	staged := make([]activities.StagedFile, 0, len(assets))
 	var total int64
 	for _, a := range assets {
-		if err := c.media.PutObject(ctx, activities.AssetKey(manifest.ID, a.path), a.data, a.contentType); err != nil {
-			return fmt.Errorf("upload %s: %w", a.path, err)
-		}
-		recorded = append(recorded, activities.Asset{
-			Path: a.path, ContentType: a.contentType, Size: int64(len(a.data)),
-		})
+		staged = append(staged, activities.StagedFile{Path: a.path, ContentType: a.contentType, Data: a.data})
 		total += int64(len(a.data))
 	}
-	if err := activities.ReplaceAssets(ctx, c.pool, manifest.ID, recorded); err != nil {
+	store := c.media
+	if len(staged) > 0 && store == nil {
+		return fmt.Errorf("this game ships assets but no media store is configured")
+	}
+	if err := activities.PublishStaged(ctx, c.pool, store, activities.BundleInfo{
+		ID: manifest.ID, Name: manifest.Name, Version: manifest.Version,
+	}, bundle, contract, copies, staged, maxAssetBytes); err != nil {
 		return err
 	}
 
-	fmt.Fprintf(c.out, "  published %s (%s) %s\n", manifest.Name, manifest.ID, manifest.Version)
+	// PublishStaged returns nil only once the version is live (the last file's
+	// receive commits it, or there were no files and it committed at once).
+	fmt.Fprintf(c.out, "  published %s (%s) %s — live\n", manifest.Name, manifest.ID, manifest.Version)
 	fmt.Fprintf(c.out, "  %d source file(s)", len(files))
-	if len(recorded) > 0 {
-		fmt.Fprintf(c.out, ", %d asset(s) — %s", len(recorded), humanBytes(total))
+	if len(staged) > 0 {
+		fmt.Fprintf(c.out, ", %d asset(s) — %s", len(staged), humanBytes(total))
 	}
 	fmt.Fprintln(c.out)
 	return nil

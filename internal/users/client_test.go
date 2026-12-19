@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/tabuhana/bombers-server/internal/auth"
-	"github.com/tabuhana/bombers-server/internal/readycopy"
 )
 
 func TestParseClientHeader(t *testing.T) {
@@ -202,11 +201,14 @@ func TestSupportedFromKeepsBuildableAndAddsTheNewest(t *testing.T) {
 	cases := []struct {
 		seen, buildable, want []int
 	}{
-		{nil, []int{1}, []int{readycopy.Wiring}},
-		{[]int{99}, []int{1}, []int{readycopy.Wiring}},
-		{[]int{1, 1, 99}, []int{1}, []int{readycopy.Wiring}},
-		// Two buildable wirings, someone seen on each: both are built.
-		{[]int{3, 1}, []int{1, 3}, []int{1, 3}},
+		// The newest (2) is always built; 1 only while someone is seen on it.
+		{nil, []int{1, 2}, []int{2}},
+		{[]int{99}, []int{1, 2}, []int{2}},
+		{[]int{1, 1, 99}, []int{1, 2}, []int{1, 2}},
+		{[]int{2}, []int{1, 2}, []int{2}},
+		{[]int{1, 2}, []int{1, 2}, []int{1, 2}},
+		// A buildable wiring above the newest is kept too, with the newest added.
+		{[]int{3, 1}, []int{1, 3}, []int{1, 2, 3}},
 	}
 	for _, c := range cases {
 		got := supportedFrom(c.seen, c.buildable)

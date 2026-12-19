@@ -1,0 +1,17 @@
+{
+  "kind": "app",
+  "manifest": {
+    "id": "ordinary-pieces",
+    "name": "Ordinary Pieces Fixture",
+    "version": "1.0.0",
+    "description": "A page that imports one file; two others are left out.",
+    "icon": "CloudSun",
+    "requiresApp": "0.4.0"
+  },
+  "files": {
+    "screen.jsx": "import { Stack } from 'bombers/ui';\nimport { greeting } from './modal';\n\nexport function screen() {\n  return (\n    <Stack>\n      <span>{greeting}</span>\n    </Stack>\n  );\n}\n",
+    "modal.jsx": "export const greeting = 'hello from modal';\n",
+    "commands.js": "export const commands = [{ name: 'never-bundled' }];\n",
+    "tile.jsx": "export default function tile() {\n  return <span>never bundled</span>;\n}\n"
+  }
+}

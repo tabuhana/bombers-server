@@ -70,7 +70,7 @@ func (h *Handler) run(ctx context.Context, sock *websocket.Conn, userID string) 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	c := &conn{out: make(chan []byte, sendQueue)}
+	c := makeConn()
 	// The socket IS the presence signal, so arriving and going are announced from
 	// here — instantly, and with no heartbeat to wait for. Only the first socket
 	// and the last one: the ones in between are other windows.
@@ -101,10 +101,7 @@ func (h *Handler) run(ctx context.Context, sock *websocket.Conn, userID string) 
 			// queue drops it like any frame: that sample is lost and the next
 			// ping is a fresh one.
 			if pong, ok := pongFor(msg); ok {
-				select {
-				case c.out <- pong:
-				default:
-				}
+				c.tryPong(pong)
 			}
 			// Anything else a client sends is ignored rather than refused. A
 			// future client that says hello should not be disconnected for it.
@@ -114,22 +111,66 @@ func (h *Handler) run(ctx context.Context, sock *websocket.Conn, userID string) 
 	ping := time.NewTicker(pingPeriod)
 	defer ping.Stop()
 
+	h.hub.pump(ctx, c,
+		func(ctx context.Context, frame []byte) error {
+			writeCtx, done := context.WithTimeout(ctx, 10*time.Second)
+			defer done()
+			return sock.Write(writeCtx, websocket.MessageText, frame)
+		},
+		ping.C,
+		func(ctx context.Context) error {
+			pingCtx, done := context.WithTimeout(ctx, pongWait)
+			defer done()
+			return sock.Ping(pingCtx)
+		})
+}
+
+// tryPong queues a pong without blocking. A full queue drops it and does NOT mark
+// anything lost: a pong is one timing sample, not state a client could re-read.
+func (c *conn) tryPong(frame []byte) {
+	select {
+	case c.out <- frame:
+	default:
+	}
+}
+
+// pump is the connection's ONE writer: nothing else writes its socket. It writes
+// queued frames, and after each one (and whenever woken) writes the `dropped`
+// marker if the queue is empty and frames of some kind were lost. If the queue is
+// not empty when it is woken it does nothing: the check after the next frame it
+// writes will catch it. write and ping are passed in so the loop can be tested
+// without a socket; it returns when ctx ends or a write or ping fails.
+func (hub *Hub) pump(ctx context.Context, c *conn, write func(context.Context, []byte) error, ping <-chan time.Time, doPing func(context.Context) error) {
+	// writeMarker writes the marker if one is due, and reports whether the socket
+	// is still good.
+	writeMarker := func() bool {
+		frame := c.marker()
+		if frame == nil {
+			return true
+		}
+		if err := write(ctx, frame); err != nil {
+			return false
+		}
+		hub.markers.Add(1)
+		return true
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case frame := <-c.out:
-			writeCtx, done := context.WithTimeout(ctx, 10*time.Second)
-			err := sock.Write(writeCtx, websocket.MessageText, frame)
-			done()
-			if err != nil {
+			if err := write(ctx, frame); err != nil {
 				return
 			}
-		case <-ping.C:
-			pingCtx, done := context.WithTimeout(ctx, pongWait)
-			err := sock.Ping(pingCtx)
-			done()
-			if err != nil {
+			if !writeMarker() {
+				return
+			}
+		case <-c.wake:
+			if !writeMarker() {
+				return
+			}
+		case <-ping:
+			if err := doPing(ctx); err != nil {
 				return
 			}
 		}

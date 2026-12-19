@@ -1,0 +1,16 @@
+{
+  "kind": "app",
+  "manifest": {
+    "id": "fixture-widget",
+    "name": "Widget Fixture",
+    "version": "1.0.0",
+    "description": "A page and a widget face.",
+    "icon": "CloudSun",
+    "requiresApp": "0.4.0"
+  },
+  "files": {
+    "screen.jsx": "import { useState } from 'react';\nimport { Button, Stack } from 'bombers/ui';\nimport { CloudSun, Plus } from 'bombers/icons';\nimport { label } from './lib/label.js';\n\nexport function screen({ sdk }) {\n  const [count, setCount] = useState(0);\n  return (\n    <Stack gap={8}>\n      <CloudSun size={18} />\n      <span>{label(count)}</span>\n      <Button icon={<Plus size={14} />} onClick={() => setCount(count + 1)}>Add one</Button>\n    </Stack>\n  );\n}\n",
+    "widget.jsx": "import { Stack } from 'bombers/ui';\nimport { CloudSun } from 'bombers/icons';\nimport { label } from './lib/label';\n\nexport default function widget() {\n  return (\n    <Stack>\n      <CloudSun size={14} />\n      <span>{label(0)}</span>\n    </Stack>\n  );\n}\n",
+    "lib/label.js": "export function label(n) {\n  return n === 1 ? '1 press' : `${n} presses`;\n}\n"
+  }
+}

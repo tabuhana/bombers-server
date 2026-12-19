@@ -1,12 +1,13 @@
 package notify
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
 )
 
-func newConn() *conn { return &conn{out: make(chan []byte, sendQueue)} }
+func newConn() *conn { return makeConn() }
 
 // read one frame, or fail — nothing here should ever need to wait.
 func read(t *testing.T, c *conn) Frame {
@@ -210,4 +211,240 @@ func TestConnectedAmongAnswersForAList(t *testing.T) {
 // A hub with no hook is how every test and every unwired build makes one.
 func TestAnnounceWithNoHookIsHarmless(t *testing.T) {
 	NewHub().announce("u1")
+}
+
+// ── broadcast, lost frames and the dropped marker ───────────────────────────
+
+// kindsOf decodes a dropped marker and returns its kinds.
+func kindsOf(t *testing.T, raw []byte) []string {
+	t.Helper()
+	var f struct {
+		T string `json:"t"`
+		D struct {
+			Kinds []string `json:"kinds"`
+		} `json:"d"`
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatalf("decode marker %s: %v", raw, err)
+	}
+	if f.T != KindDropped {
+		t.Fatalf("frame %s is not a dropped marker", raw)
+	}
+	return f.D.Kinds
+}
+
+func sameKinds(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// fill queues sendQueue frames so the next one is dropped.
+func fill(h *Hub, user string) {
+	for range sendQueue {
+		h.Send(user, KindTyping, nil)
+	}
+}
+
+func TestBroadcastReachesEverySocketOfEveryUser(t *testing.T) {
+	h := NewHub()
+	a1, a2, b := newConn(), newConn(), newConn()
+	h.add("u1", a1)
+	h.add("u1", a2)
+	h.add("u2", b)
+
+	h.Broadcast(KindRelease, map[string]any{"version": "1.2.3"})
+
+	for name, c := range map[string]*conn{"u1 first": a1, "u1 second": a2, "u2": b} {
+		if got := read(t, c).T; got != KindRelease {
+			t.Errorf("%s got %q", name, got)
+		}
+		if len(c.out) != 0 {
+			t.Errorf("%s got more than one frame", name)
+		}
+	}
+}
+
+func TestBroadcastOnANilOrEmptyHubIsHarmless(t *testing.T) {
+	var nilHub *Hub
+	nilHub.Broadcast(KindStore, nil)
+	nilHub.MarkLost(KindStore)
+	if nilHub.DroppedMarkers() != 0 {
+		t.Fatal("a nil hub counted markers")
+	}
+	NewHub().Broadcast(KindStore, nil)
+}
+
+func TestAFullQueueRecordsTheKindItLost(t *testing.T) {
+	h := NewHub()
+	c := newConn()
+	h.add("u1", c)
+	fill(h, "u1")
+	if len(c.lost) != 0 {
+		t.Fatalf("nothing was dropped yet, lost is %v", c.lost)
+	}
+
+	h.Send("u1", KindDM, nil)
+	if _, ok := c.lost[KindDM]; !ok || len(c.lost) != 1 {
+		t.Fatalf("lost is %v, want just dm", c.lost)
+	}
+	if len(c.wake) != 1 {
+		t.Fatal("a drop did not wake the writer")
+	}
+
+	// A broadcast that cannot land is lost the same way.
+	h.Broadcast(KindStore, nil)
+	if _, ok := c.lost[KindStore]; !ok {
+		t.Fatalf("a dropped broadcast was not recorded: %v", c.lost)
+	}
+}
+
+func TestADroppedPongIsNotCounted(t *testing.T) {
+	h := NewHub()
+	c := newConn()
+	h.add("u1", c)
+	fill(h, "u1")
+
+	c.tryPong([]byte(`{"t":"pong"}`))
+
+	if len(c.lost) != 0 || len(c.wake) != 0 {
+		t.Fatalf("a dropped pong marked lost %v", c.lost)
+	}
+}
+
+// The marker has to follow every frame queued before the loss, so it is held back
+// until the queue is empty.
+func TestTheMarkerWaitsForTheQueueAndListsKindsOnceSorted(t *testing.T) {
+	h := NewHub()
+	c := newConn()
+	h.add("u1", c)
+	fill(h, "u1")
+	h.Send("u1", KindDM, nil)
+	h.Send("u1", KindProfile, nil)
+	h.Send("u1", KindDM, nil)
+
+	if c.marker() != nil {
+		t.Fatal("a marker was due while frames were still queued")
+	}
+	for range sendQueue {
+		<-c.out
+	}
+	got := kindsOf(t, c.marker())
+	if !sameKinds(got, []string{"dm", "profile"}) {
+		t.Fatalf("kinds %v, want [dm profile]", got)
+	}
+	if c.marker() != nil {
+		t.Fatal("the set was not reset by taking it")
+	}
+}
+
+// pumpFor runs the connection's writer against a fake socket whose written frames
+// arrive on the returned channel.
+func pumpFor(t *testing.T, h *Hub, c *conn) <-chan []byte {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	written := make(chan []byte, 64)
+	go h.pump(ctx, c, func(_ context.Context, frame []byte) error {
+		written <- frame
+		return nil
+	}, nil, nil)
+	return written
+}
+
+func next(t *testing.T, ch <-chan []byte) []byte {
+	t.Helper()
+	select {
+	case raw := <-ch:
+		return raw
+	case <-time.After(2 * time.Second):
+		t.Fatal("the writer wrote nothing")
+		return nil
+	}
+}
+
+func TestTheWriterPutsTheMarkerAfterTheQueuedFrames(t *testing.T) {
+	h := NewHub()
+	c := newConn()
+	h.add("u1", c)
+	fill(h, "u1")
+	h.Send("u1", KindDM, nil)
+	h.Send("u1", KindProfile, nil)
+
+	written := pumpFor(t, h, c)
+
+	for i := range sendQueue {
+		var f Frame
+		if err := json.Unmarshal(next(t, written), &f); err != nil || f.T != KindTyping {
+			t.Fatalf("frame %d is %v (err %v), want the queued typing frame", i, f, err)
+		}
+	}
+	if got := kindsOf(t, next(t, written)); !sameKinds(got, []string{"dm", "profile"}) {
+		t.Fatalf("kinds %v", got)
+	}
+	select {
+	case extra := <-written:
+		t.Fatalf("an extra frame followed the marker: %s", extra)
+	case <-time.After(20 * time.Millisecond):
+	}
+}
+
+// The writer is idle with an empty queue when the loss is recorded: only the wake
+// makes it look again.
+func TestAnIdleWriterIsWokenByALateDrop(t *testing.T) {
+	h := NewHub()
+	c := newConn()
+	h.add("u1", c)
+	written := pumpFor(t, h, c)
+
+	c.markLost(KindFriend)
+
+	if got := kindsOf(t, next(t, written)); !sameKinds(got, []string{"friend"}) {
+		t.Fatalf("kinds %v", got)
+	}
+}
+
+func TestMarkLostGivesEverySocketOneMarker(t *testing.T) {
+	h := NewHub()
+	a, b, c := newConn(), newConn(), newConn()
+	h.add("u1", a)
+	h.add("u1", b)
+	h.add("u2", c)
+
+	h.MarkLost(KindStore, KindRelease)
+
+	for _, cn := range []*conn{a, b, c} {
+		if got := kindsOf(t, cn.marker()); !sameKinds(got, []string{"release", "store"}) {
+			t.Errorf("kinds %v, want [release store]", got)
+		}
+		if cn.marker() != nil {
+			t.Error("a second marker was due")
+		}
+	}
+}
+
+func TestDroppedMarkersCountsWhatTheWriterWrote(t *testing.T) {
+	h := NewHub()
+	c := newConn()
+	h.add("u1", c)
+	written := pumpFor(t, h, c)
+
+	c.markLost(KindDM)
+	kindsOf(t, next(t, written))
+	c.markLost(KindProfile)
+	kindsOf(t, next(t, written))
+
+	// The writer counts a marker after writing it and before it takes the next
+	// frame, so once this sentinel is out the count is settled.
+	h.Send("u1", KindFriend, nil)
+	next(t, written)
+	if got := h.DroppedMarkers(); got != 2 {
+		t.Fatalf("DroppedMarkers = %d, want 2", got)
+	}
 }

@@ -96,10 +96,11 @@ func TestDBSupportedWirings(t *testing.T) {
 		t.Fatalf("seen %v, want [1 99] (no 7: too old)", seen)
 	}
 
-	// 99 has no builder, so it is never asked for.
+	// 99 has no builder, so it is never asked for; wiring 1 is kept because the
+	// old client was seen, and the newest (2) is always in.
 	got, err = SupportedWirings(ctx, pool)
-	if err != nil || len(got) != 1 || got[0] != readycopy.Wiring {
-		t.Fatalf("got %v %v, want [%d]", got, err, readycopy.Wiring)
+	if err != nil || len(got) != 2 || got[0] != 1 || got[1] != readycopy.Wiring {
+		t.Fatalf("got %v %v, want [1 %d]", got, err, readycopy.Wiring)
 	}
 }
 

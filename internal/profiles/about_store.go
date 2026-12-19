@@ -56,34 +56,69 @@ func getAbout(ctx context.Context, db dbExecutor, authorID, subjectID string) (*
 // upsertAbout inserts or replaces the caller's about-card for one subject. One
 // row per (author, subject), so ON CONFLICT overwrites content + visibility and
 // bumps updated_at; created_at is preserved.
+//
+// The old CTE also returns the card's visibility BEFORE this write, in the same
+// round trip: a data-modifying statement's CTE sees the table as it was before
+// the statement ran, so it reads the old row even though the upsert replaces it.
+// NULL means the card is new. The push needs it to know whether the subject
+// could see the card before this write.
 const upsertAboutSQL = `
+WITH old AS (
+  SELECT visibility FROM about_cards WHERE author_id = $1 AND subject_id = $2
+)
 INSERT INTO about_cards (author_id, subject_id, content, visibility, updated_at)
 VALUES ($1, $2, $3, $4, NOW())
 ON CONFLICT (author_id, subject_id) DO UPDATE SET
   content    = EXCLUDED.content,
   visibility = EXCLUDED.visibility,
   updated_at = NOW()
-RETURNING author_id, subject_id, content, visibility, updated_at
+RETURNING author_id, subject_id, content, visibility, updated_at, (SELECT visibility FROM old)
 `
 
-func upsertAbout(ctx context.Context, pool *pgxpool.Pool, a *aboutRecord) (*aboutRecord, error) {
+// upsertAbout returns the saved card and the visibility it had before this write
+// (nil when the card is new).
+func upsertAbout(ctx context.Context, pool *pgxpool.Pool, a *aboutRecord) (*aboutRecord, *string, error) {
 	var out aboutRecord
+	var oldVis *string
 	err := pool.QueryRow(ctx, upsertAboutSQL, a.AuthorID, a.SubjectID, a.Content, a.Visibility).Scan(
-		&out.AuthorID, &out.SubjectID, &out.Content, &out.Visibility, &out.UpdatedAt,
+		&out.AuthorID, &out.SubjectID, &out.Content, &out.Visibility, &out.UpdatedAt, &oldVis,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("upsert about-card: %w", err)
+		return nil, nil, fmt.Errorf("upsert about-card: %w", err)
 	}
-	return &out, nil
+	return &out, oldVis, nil
 }
 
-const deleteAboutSQL = `DELETE FROM about_cards WHERE author_id = $1 AND subject_id = $2`
+const deleteAboutSQL = `DELETE FROM about_cards WHERE author_id = $1 AND subject_id = $2 RETURNING visibility`
 
-func deleteAbout(ctx context.Context, db dbExecutor, authorID, subjectID string) error {
-	if _, err := db.Exec(ctx, deleteAboutSQL, authorID, subjectID); err != nil {
-		return fmt.Errorf("delete about-card: %w", err)
+// deleteAbout removes the card and returns the visibility it had, and whether a
+// row was there at all. Deleting nothing is not an error.
+func deleteAbout(ctx context.Context, db dbExecutor, authorID, subjectID string) (string, bool, error) {
+	var vis string
+	err := db.QueryRow(ctx, deleteAboutSQL, authorID, subjectID).Scan(&vis)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
 	}
-	return nil
+	if err != nil {
+		return "", false, fmt.Errorf("delete about-card: %w", err)
+	}
+	return vis, true, nil
+}
+
+// aboutRecipients is who hears about a write to an about-card. oldVis and newVis
+// are the card's visibility before and after; nil oldVis is a new card, nil newVis
+// a deleted one. The author always hears (their other windows re-read
+// GET /me/about). The subject hears only when the card was or is shared with
+// them AND the two are accepted friends: a private card tells its subject
+// nothing, since a frame would reveal that a note about them exists.
+func aboutRecipients(authorID, subjectID string, oldVis, newVis *string, friends bool) []string {
+	out := []string{authorID}
+	shared := (oldVis != nil && *oldVis == AboutVisibilitySubject) ||
+		(newVis != nil && *newVis == AboutVisibilitySubject)
+	if shared && friends {
+		out = append(out, subjectID)
+	}
+	return out
 }
 
 // listAboutByAuthor returns all about-cards the author has written, regardless

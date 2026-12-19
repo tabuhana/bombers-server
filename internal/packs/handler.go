@@ -15,6 +15,7 @@ import (
 	"github.com/tabuhana/bombers-server/internal/httpx"
 	"github.com/tabuhana/bombers-server/internal/logx"
 	"github.com/tabuhana/bombers-server/internal/media"
+	"github.com/tabuhana/bombers-server/internal/staging"
 )
 
 // The HTTP surface. Browsing, downloading and fetching assets are read-only and
@@ -37,6 +38,12 @@ const (
 	errBundleTooLarge      = "bundle_too_large"
 	errAssetTooLarge       = "asset_too_large"
 	errNoMediaStore        = "media_store_unavailable"
+
+	// Staged-publish codes (docs/pushes-and-wiring-2.md, section d).
+	errInvalidStaged    = "invalid_staged_assets"
+	errStageNotFound    = "stage_not_found"
+	errAssetNotDeclared = "asset_not_declared"
+	errAssetMismatch    = "asset_mismatch"
 )
 
 type Handler struct {
@@ -275,7 +282,7 @@ func (h *Handler) Asset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	meta, err := GetAsset(r.Context(), h.pool, id, path)
+	meta, set, err := GetAsset(r.Context(), h.pool, id, path)
 	if errors.Is(err, ErrNotFound) {
 		httpx.WriteError(w, http.StatusNotFound, errPackNotFound)
 		return
@@ -290,7 +297,8 @@ func (h *Handler) Asset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := h.storage.GetObject(r.Context(), AssetKey(id, path))
+	// The pack's file set when it has one (a staged publish), else the flat layout.
+	body, err := h.storage.GetObject(r.Context(), ObjectKey(id, set, path))
 	if err != nil {
 		if errors.Is(err, media.ErrObjectNotFound) {
 			httpx.WriteError(w, http.StatusNotFound, errPackNotFound)
@@ -341,6 +349,29 @@ func (h *Handler) Publish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// staged_assets (the files that will follow) is taken off FIRST, so the stored
+	// bundle is pack.json as it always was. A body without the key comes back as
+	// the same bytes, and the legacy path below is today's.
+	raw, declared, staged, err := staging.Split(raw)
+	if err != nil {
+		httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{
+			"error":   errInvalidStaged,
+			"message": err.Error(),
+		})
+		return
+	}
+	if staged {
+		// Judged before anything is written: a fault here is the publisher's to
+		// fix and costs nothing.
+		if err := staging.Validate(declared, AssetLimit, ValidAssetPath); err != nil {
+			httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{
+				"error":   errInvalidStaged,
+				"message": err.Error(),
+			})
+			return
+		}
+	}
+
 	// The only keys the server reads: they become the denormalized listing
 	// columns. Everything else in pack.json stays opaque.
 	var manifest struct {
@@ -371,11 +402,26 @@ func (h *Handler) Publish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := Upsert(r.Context(), h.pool, Record{ID: id, Name: name, Version: version, Bundle: raw}); err != nil {
+	if staged {
+		h.publishStaged(w, r, BundleInfo{ID: id, Name: name, Version: version}, raw, declared)
+		return
+	}
+
+	// LEGACY PATH (no staged_assets): live at once, files PUT after it with no
+	// ?stage=. It ANNOUNCES NOTHING, exactly as before: this is a compatibility
+	// window until the client sends staged_assets, and the next server release
+	// refuses a publish without it. Also points the pack back at the flat layout
+	// and drops a pending stage of this pack (PublishLegacy), so what the legacy
+	// PUTs write is what is served.
+	old, err := PublishLegacy(r.Context(), h.pool, Record{ID: id, Name: name, Version: version, Bundle: raw})
+	if err != nil {
 		logx.Error("packs: publish %s: %v", id, err)
 		httpx.WriteError(w, http.StatusInternalServerError, "could not publish pack")
 		return
 	}
+	// The file set the pack left, and the dropped stage's, are of no use to anyone.
+	RemoveSet(r.Context(), h.storage, id, old.Set)
+	RemoveSet(r.Context(), h.storage, id, old.Stage)
 
 	// Rows first: once they are gone nothing serves the old bytes, so a failure
 	// to reach object storage below leaves invisible litter rather than a pack
@@ -393,6 +439,43 @@ func (h *Handler) Publish(w http.ResponseWriter, r *http.Request) {
 
 	logx.Info("packs: published %s (%s) %s", id, name, version)
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"id": id, "name": name, "version": version})
+}
+
+// publishStaged is step 1 of a staged publish: write the pending stage, change
+// nothing live (unless the declared list is empty).
+//
+//	202 {"id", "name", "version", "stage": "<stage id>", "live": false}
+//	200 {"id", "name", "version", "stage": "<stage id>", "live": true}   no files: committed now
+func (h *Handler) publishStaged(w http.ResponseWriter, r *http.Request, info BundleInfo, stripped []byte, declared []staging.Asset) {
+	ctx := r.Context()
+	// The sweep runs at every step 1. A failure never fails the publish: it is
+	// housekeeping, and the next one retries.
+	if err := Sweep(ctx, h.pool, h.storage); err != nil {
+		logx.Warn("packs: sweep: %v", err)
+	}
+	res, err := Stage(ctx, h.pool, info, stripped, declared)
+	if err != nil {
+		logx.Error("packs: stage %s: %v", info.ID, err)
+		httpx.WriteError(w, http.StatusInternalServerError, "could not publish pack")
+		return
+	}
+	// The stage this one replaced: its rows are gone, its bytes go now.
+	RemoveSet(ctx, h.storage, info.ID, res.Replaced)
+	status := http.StatusAccepted
+	if res.Live {
+		RemoveFiles(ctx, h.storage, info.ID, res.Old)
+		status = http.StatusOK
+		logx.Info("packs: published %s (%s) %s (no files)", info.ID, info.Name, info.Version)
+	} else {
+		logx.Info("packs: staged %s (%s) %s, %d files to come", info.ID, info.Name, info.Version, len(declared))
+	}
+	httpx.WriteJSON(w, status, map[string]any{
+		"id":      info.ID,
+		"name":    info.Name,
+		"version": info.Version,
+		"stage":   res.StageID,
+		"live":    res.Live,
+	})
 }
 
 // PublishAsset → PUT /packs/{id}/assets/* : the raw bytes of ONE asset — a
@@ -424,6 +507,12 @@ func (h *Handler) PublishAsset(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		httpx.WriteError(w, http.StatusBadRequest, errInvalidBody)
+		return
+	}
+	// A staged publish's file: checked against its declaration and written into the
+	// stage's own set. Without ?stage= this is the legacy path below, unchanged.
+	if stage := r.URL.Query().Get("stage"); stage != "" {
+		h.publishStagedAsset(w, r, id, path, stage, data)
 		return
 	}
 	if len(data) == 0 {
@@ -465,10 +554,87 @@ func (h *Handler) PublishAsset(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, asset)
 }
 
-// Unpublish → DELETE /packs/{id} : remove a pack, its asset rows, and its
-// stored bytes. ADMIN-ONLY. Idempotent — removing what isn't there reports
-// `removed: false` rather than 404, so a retry after a dropped response isn't
-// an error (the same contract the node store's unpublish gives).
+// publishStagedAsset is PUT /packs/{id}/assets/*?stage=<stage id>. The id and path
+// are already validated and the body already read under the asset cap.
+//
+//	201 {"path", "size_bytes", "live": false|true, "remaining": N}
+//	200 {... "live": true, "remaining": 0}   a retried last PUT, the stage already live
+//	404 stage_not_found / 400 asset_not_declared / 400 asset_mismatch
+//
+// The bytes are checked against the declaration BEFORE anything is written, so a
+// wrong file is never stored, and they go to the stage's own set, never to the
+// live files. The PUT that delivers the last declared file commits the version.
+func (h *Handler) publishStagedAsset(w http.ResponseWriter, r *http.Request, id, path, stage string, data []byte) {
+	ctx := r.Context()
+	decl, err := StageAsset(ctx, h.pool, id, stage, path)
+	if errors.Is(err, ErrStageNotFound) {
+		// A retried last PUT: its answer was lost, the stage is gone because it
+		// committed. That is a success, not a missing stage.
+		if live, lerr := StageIsLive(ctx, h.pool, id, stage); lerr == nil && live {
+			httpx.WriteJSON(w, http.StatusOK, map[string]any{
+				"path": path, "size_bytes": len(data), "live": true, "remaining": 0,
+			})
+			return
+		}
+	}
+	if h.stagedAssetError(w, id, path, err) {
+		return
+	}
+	if int64(len(data)) != decl.Size || staging.SumHex(data) != decl.SHA256 {
+		httpx.WriteError(w, http.StatusBadRequest, errAssetMismatch)
+		return
+	}
+	if h.storage == nil {
+		httpx.WriteError(w, http.StatusInternalServerError, errNoMediaStore)
+		return
+	}
+	// The DECLARED content type is the one stored, so what is served is what the
+	// publisher said, not whatever header this request happened to carry.
+	if err := h.storage.PutObject(ctx, staging.SetKey(storeWord, id, stage, path), data, decl.ContentType); err != nil {
+		logx.Error("packs: put asset %s/%s (stage %s): %v", id, path, stage, err)
+		httpx.WriteError(w, http.StatusInternalServerError, "could not store asset")
+		return
+	}
+	res, err := ReceiveAsset(ctx, h.pool, id, stage, path, int64(len(data)), decl.SHA256)
+	if h.stagedAssetError(w, id, path, err) {
+		return
+	}
+	status := http.StatusCreated
+	if res.AlreadyLive {
+		status = http.StatusOK
+	}
+	if res.Live && !res.AlreadyLive {
+		RemoveFiles(ctx, h.storage, id, res.Old)
+		logx.Info("packs: published %s (staged, set %s)", id, stage)
+	}
+	httpx.WriteJSON(w, status, map[string]any{
+		"path": path, "size_bytes": len(data), "live": res.Live, "remaining": res.Remaining,
+	})
+}
+
+// stagedAssetError answers the errors the staged asset path shares and reports
+// whether it did. nil is not an error.
+func (h *Handler) stagedAssetError(w http.ResponseWriter, id, path string, err error) bool {
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, ErrStageNotFound):
+		httpx.WriteError(w, http.StatusNotFound, errStageNotFound)
+	case errors.Is(err, ErrAssetNotDeclared):
+		httpx.WriteError(w, http.StatusBadRequest, errAssetNotDeclared)
+	case errors.Is(err, ErrAssetMismatch):
+		httpx.WriteError(w, http.StatusBadRequest, errAssetMismatch)
+	default:
+		logx.Error("packs: staged asset %s/%s: %v", id, path, err)
+		httpx.WriteError(w, http.StatusInternalServerError, "could not store asset")
+	}
+	return true
+}
+
+// Unpublish → DELETE /packs/{id} : remove a pack, its asset rows, its pending
+// stage, and its stored bytes. ADMIN-ONLY. Idempotent — removing what isn't there
+// reports `removed: false` rather than 404, so a retry after a dropped response
+// isn't an error (the same contract the node store's unpublish gives).
 func (h *Handler) Unpublish(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if !ValidPackID(id) {
@@ -476,21 +642,17 @@ func (h *Handler) Unpublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	removed, err := Delete(r.Context(), h.pool, id)
+	removed, _, err := Unpublish(r.Context(), h.pool, id)
 	if err != nil {
 		logx.Error("packs: unpublish %s: %v", id, err)
 		httpx.WriteError(w, http.StatusInternalServerError, "could not unpublish pack")
 		return
 	}
-	// The asset ROWS cascade with the pack; the bytes are ours to remove. Run it
-	// even when no row was deleted — a publish interrupted between the pack and
-	// its assets leaves objects behind, and this is the only thing that ever
-	// clears them.
-	if h.storage != nil {
-		if err := h.storage.RemovePrefix(r.Context(), AssetKey(id, "")); err != nil {
-			logx.Error("packs: remove stored assets %s: %v", id, err)
-		}
-	}
+	// The asset ROWS cascade with the pack; the bytes are ours to remove: the flat
+	// folder and every file set, a pending stage's included. Run it even when no
+	// row was deleted — a publish interrupted between the pack and its assets
+	// leaves objects behind, and this is the only thing that ever clears them.
+	RemoveItemFiles(r.Context(), h.storage, id)
 	if removed {
 		logx.Info("packs: unpublished %s", id)
 	}

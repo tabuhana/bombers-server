@@ -2,8 +2,11 @@ package console
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
+	"github.com/tabuhana/bombers-server/internal/announce"
+	"github.com/tabuhana/bombers-server/internal/logx"
 	"github.com/tabuhana/bombers-server/internal/releases"
 )
 
@@ -79,5 +82,29 @@ func runUnpublishRelease(ctx context.Context, c *Console, args []string) error {
 		}
 	}
 	fmt.Fprintf(c.out, "  unpublished %s\n", version)
+	announceOffered(ctx, c)
 	return nil
+}
+
+// announceOffered tells connected apps what release is now offered after a
+// console unpublish. WHY it goes through announce: this is a separate process
+// with no notify hub, so it cannot push to sockets itself. It writes a Postgres
+// NOTIFY instead, and the HTTP server's listener turns that into the push. Like
+// the HTTP path it is a hint, so a failure is logged and never fails the command.
+func announceOffered(ctx context.Context, c *Console) {
+	var version *string
+	rec, err := releases.Latest(ctx, c.pool)
+	switch {
+	case errors.Is(err, releases.ErrNotFound):
+		// Nothing offered now: announce null.
+	case err != nil:
+		logx.Error("console: announce release: read latest: %v", err)
+		return
+	default:
+		v := rec.Version
+		version = &v
+	}
+	if err := announce.Release(ctx, c.pool, version); err != nil {
+		logx.Error("console: announce release: %v", err)
+	}
 }

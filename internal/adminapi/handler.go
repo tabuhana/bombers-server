@@ -83,6 +83,10 @@ type Deps struct {
 
 	NotifySockets func() int
 	RoomsSockets  func() int
+	// DroppedMarkers is how many `dropped` markers the nudge socket has written
+	// since boot: frames lost on a full queue, after which the client was told to
+	// re-read. A number that climbs says the 16-frame queue is too small.
+	DroppedMarkers func() int64
 	// Online answers, for a list of user ids, which have a socket open now.
 	Online func(ids []string) map[string]bool
 
@@ -421,18 +425,23 @@ func (h *Handler) Status(w http.ResponseWriter, r *http.Request) {
 	if h.d.RoomsSockets != nil {
 		sockets["rooms"] = h.d.RoomsSockets()
 	}
+	var droppedMarkers int64
+	if h.d.DroppedMarkers != nil {
+		droppedMarkers = h.d.DroppedMarkers()
+	}
 
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
-		"host":           requestHost(r),
-		"up":             true,
-		"version":        h.d.Version,
-		"started_at":     h.d.StartedAt,
-		"uptime_seconds": int64(now.Sub(h.d.StartedAt).Seconds()),
-		"requests":       points,
-		"response_ms":    responseMS,
-		"database":       db,
-		"storage":        storage,
-		"sockets":        sockets,
+		"host":            requestHost(r),
+		"up":              true,
+		"version":         h.d.Version,
+		"started_at":      h.d.StartedAt,
+		"uptime_seconds":  int64(now.Sub(h.d.StartedAt).Seconds()),
+		"requests":        points,
+		"response_ms":     responseMS,
+		"database":        db,
+		"storage":         storage,
+		"sockets":         sockets,
+		"dropped_markers": droppedMarkers,
 	})
 }
 

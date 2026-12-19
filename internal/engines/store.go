@@ -11,6 +11,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/tabuhana/bombers-server/internal/announce"
+	"github.com/tabuhana/bombers-server/internal/staging"
 )
 
 // BundleLimit caps a published store bundle — engine sources are small text
@@ -210,12 +213,16 @@ func Bundle(ctx context.Context, db dbExecutor, id string) (json.RawMessage, err
 	return bundle, nil
 }
 
+// asset_set = NULL: this is the LEGACY publish (no staged_assets), whose files
+// are PUT afterwards into the flat layout engines/<id>/<path>, so that is what
+// must be served. A staged publish sets asset_set to its stage id instead
+// (commitUpsertSQL in staged.go).
 const upsertSQL = `
-INSERT INTO engines (id, name, version, bundle, updated_at)
-VALUES ($1, $2, $3, $4, now())
+INSERT INTO engines (id, name, version, bundle, updated_at, asset_set)
+VALUES ($1, $2, $3, $4, now(), NULL)
 ON CONFLICT (id) DO UPDATE SET
   name = EXCLUDED.name, version = EXCLUDED.version,
-  bundle = EXCLUDED.bundle, updated_at = now()
+  bundle = EXCLUDED.bundle, updated_at = now(), asset_set = NULL
 `
 
 // PublishBundle validates a raw {manifest, files} bundle and publishes (or
@@ -234,13 +241,82 @@ func PublishBundle(ctx context.Context, db dbExecutor, raw []byte) (BundleInfo, 
 	return info, nil
 }
 
-// Unpublish removes an engine from the store. Reports whether it existed.
-func Unpublish(ctx context.Context, db dbExecutor, id string) (bool, error) {
-	tag, err := db.Exec(ctx, `DELETE FROM engines WHERE id = $1`, id)
+// LegacyOld is what a legacy publish displaced, for the caller to remove from
+// storage once the publish has landed.
+type LegacyOld struct {
+	// Set is the asset_set the item pointed at before ("" when it was NULL).
+	Set string
+	// Stage is the pending stage this publish deleted ("" for none).
+	Stage string
+}
+
+// PublishLegacy is PublishBundle for the publish an old client makes (no
+// staged_assets): live at once, no push (see the handler for why), and it reports
+// what it displaced. In the same transaction it points the item back at the flat
+// layout (asset_set = NULL, in upsertSQL) and deletes the engine's pending stage,
+// so a stage from a newer client can never commit over this publish later.
+func PublishLegacy(ctx context.Context, pool *pgxpool.Pool, info BundleInfo, raw []byte) (LegacyOld, error) {
+	var old LegacyOld
+	tx, err := pool.Begin(ctx)
 	if err != nil {
-		return false, fmt.Errorf("unpublish %s: %w", id, err)
+		return old, fmt.Errorf("publish %s: %w", info.ID, err)
 	}
-	return tag.RowsAffected() > 0, nil
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var oldSet *string
+	if err := tx.QueryRow(ctx, `SELECT asset_set FROM engines WHERE id = $1`, info.ID).Scan(&oldSet); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return old, fmt.Errorf("publish %s: read live set: %w", info.ID, err)
+	}
+	if oldSet != nil {
+		old.Set = *oldSet
+	}
+	if err := tx.QueryRow(ctx, deleteStageForEngineSQL, info.ID).Scan(&old.Stage); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return old, fmt.Errorf("publish %s: clear pending stage: %w", info.ID, err)
+	}
+	if _, err := tx.Exec(ctx, upsertSQL, info.ID, info.Name, info.Version, raw); err != nil {
+		return old, fmt.Errorf("publish %s: %w", info.ID, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return LegacyOld{}, err
+	}
+	return old, nil
+}
+
+// Unpublish removes an engine from the store, and its pending stage if it has
+// one, in ONE transaction. removed reports whether the engine itself existed;
+// stageID is the pending stage that was deleted ("" for none), which can be set
+// when removed is false (a first publish that never finished).
+//
+// The `removed` push is sent from inside this transaction, so it is delivered
+// only if the delete really committed, and only when a row was removed (an
+// unpublish of nothing announces nothing).
+//
+// The caller removes the BYTES afterwards (RemoveItemFiles: the flat folder and
+// every set, the stage's included).
+func Unpublish(ctx context.Context, pool *pgxpool.Pool, id string) (removed bool, stageID string, err error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return false, "", fmt.Errorf("unpublish %s: %w", id, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := tx.QueryRow(ctx, deleteStageForEngineSQL, id).Scan(&stageID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return false, "", fmt.Errorf("unpublish %s: delete stage: %w", id, err)
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM engines WHERE id = $1`, id)
+	if err != nil {
+		return false, "", fmt.Errorf("unpublish %s: %w", id, err)
+	}
+	removed = tag.RowsAffected() > 0
+	if removed {
+		if err := announce.StoreRemoved(ctx, tx, announce.StoreEngine, id); err != nil {
+			return false, "", fmt.Errorf("unpublish %s: announce: %w", id, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, "", fmt.Errorf("unpublish %s: commit: %w", id, err)
+	}
+	return removed, stageID, nil
 }
 
 // ── assets ───────────────────────────────────────────────────────────────────
@@ -398,23 +474,38 @@ func ListAssets(ctx context.Context, db dbExecutor, engineID string) ([]Asset, e
 	return assets, rows.Err()
 }
 
+// getAssetSQL joins the engine so one query yields both the asset row and the
+// file set the engine's files live in (NULL = the flat layout).
 const getAssetSQL = `
-SELECT content_type, size_bytes
-FROM engine_assets
-WHERE engine_id = $1 AND path = $2
+SELECT s.content_type, s.size_bytes, e.asset_set
+FROM engine_assets s
+JOIN engines e ON e.id = s.engine_id
+WHERE s.engine_id = $1 AND s.path = $2
 `
 
-// GetAsset returns one asset's metadata; the bytes come from object storage.
-func GetAsset(ctx context.Context, db dbExecutor, engineID, path string) (*Asset, error) {
+// GetAsset returns one asset's metadata and the engine's asset_set (nil = the
+// flat layout); the bytes come from object storage under
+// ObjectKey(engineID, set, path).
+func GetAsset(ctx context.Context, db dbExecutor, engineID, path string) (*Asset, *string, error) {
 	a := Asset{Path: path}
-	err := db.QueryRow(ctx, getAssetSQL, engineID, path).Scan(&a.ContentType, &a.Size)
+	var set *string
+	err := db.QueryRow(ctx, getAssetSQL, engineID, path).Scan(&a.ContentType, &a.Size, &set)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
+		return nil, nil, ErrNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("get asset: %w", err)
+		return nil, nil, fmt.Errorf("get asset: %w", err)
 	}
-	return &a, nil
+	return &a, set, nil
+}
+
+// ObjectKey is where an asset's bytes are read from: the item's file set when it
+// has one, else the flat layout every item had before staged publishes.
+func ObjectKey(engineID string, set *string, path string) string {
+	if set != nil {
+		return staging.SetKey(storeWord, engineID, *set, path)
+	}
+	return AssetKey(engineID, path)
 }
 
 // ErrNotFound is returned for an asset this engine does not ship. The BUNDLE

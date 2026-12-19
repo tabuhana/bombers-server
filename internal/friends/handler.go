@@ -63,7 +63,9 @@ const (
 
 // Notify is called when the other party should look at their friends list
 // again — a request arrived, one they sent was accepted or rejected, one sent to
-// them was cancelled, or a friend removed them. A function rather
+// them was cancelled, a friend removed them, or a block ended a friendship or
+// request they could see. Every successful write also nudges the ACTOR, so
+// their other windows and devices stay in step. A function rather
 // than an import of the notify package: a domain reaching into another domain is
 // the thing this codebase does not do. Nil means nobody is listening.
 type Notify func(userID string)
@@ -177,6 +179,8 @@ func (h *Handler) SendRequest(w http.ResponseWriter, r *http.Request) {
 	// dock, and waiting for a refresh to find out somebody added you is the kind
 	// of lateness that makes an app feel dead.
 	h.nudge(target.ID)
+	// The sender's other windows and devices show the same request list.
+	h.nudge(authedID)
 	httpx.WriteJSON(w, status, sendRequestResponse{
 		User:  target.public(),
 		State: state,
@@ -316,6 +320,9 @@ func (h *Handler) actOnRequest(w http.ResponseWriter, r *http.Request, action re
 	// Tell the person who asked. Accepting concerns them far more than it
 	// concerns you — you already know what you just clicked.
 	h.nudge(requesterID)
+	// And the actor's other windows and devices, so a request accepted or
+	// rejected on one machine clears from the others.
+	h.nudge(authedID)
 	httpx.WriteJSON(w, http.StatusOK, sendRequestResponse{
 		User:  user.public(),
 		State: newState,
@@ -446,6 +453,8 @@ func (h *Handler) CancelRequest(w http.ResponseWriter, r *http.Request) {
 	// Tell the person it was sent to: it is sitting in their incoming list, and
 	// nothing local to them happened that could make it go away.
 	h.nudge(addresseeID)
+	// And the sender's other windows and devices, still showing it as outgoing.
+	h.nudge(authedID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -546,6 +555,8 @@ func (h *Handler) RemoveFriend(w http.ResponseWriter, r *http.Request) {
 	// still waiting on facts that stopped coming — and nothing local to them
 	// happened, so nothing local to them can notice.
 	h.nudge(targetID)
+	// And the actor's other windows and devices, whose lists just lost a friend.
+	h.nudge(authedID)
 	httpx.WriteJSON(w, http.StatusOK, sendRequestResponse{
 		User:  user.public(),
 		State: responseStateRemoved,
@@ -612,10 +623,18 @@ func (h *Handler) Block(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, actErr := h.blockUser(r.Context(), authedID, targetID)
+	user, targetSees, actErr := h.blockUser(r.Context(), authedID, targetID)
 	if actErr != nil {
 		writeSendRequestError(w, actErr)
 		return
+	}
+	// The actor's own sockets always: their friends/requests lists changed. The
+	// target is told ONLY if the block removed something they could already see
+	// (a friend or a request, as an unfriend or cancel would). A block must never
+	// announce itself to somebody who could not see the relationship it ends.
+	h.nudge(authedID)
+	if targetSees {
+		h.nudge(targetID)
 	}
 	httpx.WriteJSON(w, http.StatusOK, sendRequestResponse{
 		User:  user.public(),
@@ -623,12 +642,33 @@ func (h *Handler) Block(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Handler) blockUser(ctx context.Context, authedID, targetID string) (*userRecord, error) {
+// blockTargetSees is the one rule for whether blocking changes anything the
+// TARGET can read: only when an accepted or pending row (either direction)
+// becomes blocked, since their friends or request list then loses an entry. No
+// prior row, a block I already placed, and a block they placed all change
+// nothing visible to them. blockUser's switch calls this, so there is one
+// source of truth.
+func blockTargetSees(existing *friendshipRow, authedID, targetID string) bool {
+	switch {
+	case existing == nil:
+		return false
+	case existing.State == StateBlocked && existing.RequestedBy == targetID:
+		return false
+	case existing.State == StateBlocked && existing.RequestedBy == authedID:
+		return false
+	default:
+		return true
+	}
+}
+
+// blockUser returns the target's record and whether the target could see the
+// change (see blockTargetSees).
+func (h *Handler) blockUser(ctx context.Context, authedID, targetID string) (*userRecord, bool, error) {
 	userA, userB := canonicalPair(authedID, targetID)
 
 	tx, err := h.pool.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -638,43 +678,45 @@ func (h *Handler) blockUser(ctx context.Context, authedID, targetID string) (*us
 	user, err := getUserByID(ctx, tx, targetID)
 	if err != nil {
 		if errors.Is(err, ErrUserNotFound) {
-			return nil, sendErr(http.StatusNotFound, errNotFriends)
+			return nil, false, sendErr(http.StatusNotFound, errNotFriends)
 		}
-		return nil, err
+		return nil, false, err
 	}
 
 	existing, err := getFriendshipForUpdate(ctx, tx, userA, userB)
 	if err != nil && !errors.Is(err, ErrFriendshipNotFound) {
-		return nil, err
+		return nil, false, err
 	}
 
+	// blockTargetSees is true exactly when the row is accepted or pending and
+	// is converted below; the switch branches on it so the two cannot drift.
+	targetSees := blockTargetSees(existing, authedID, targetID)
 	switch {
 	case existing == nil:
 		// No prior relationship — create a fresh blocked row.
 		if err := insertBlockedFriendship(ctx, tx, userA, userB, authedID); err != nil {
-			return nil, err
+			return nil, false, err
 		}
-	case existing.State == StateBlocked && existing.RequestedBy == targetID:
-		// THEY blocked ME. Leave the row alone — preserves no-leak (we
-		// don't reveal their block existed) and the unblock authority
-		// stays with the original blocker. Net effect for the caller is
-		// the same: no interaction with target. Known limitation: if the
-		// other party later unblocks, the block is effectively gone for
-		// both parties; the single-row-per-pair model has no way to
-		// represent two simultaneous blocks. Acceptable at v1 scale.
-	case existing.State == StateBlocked && existing.RequestedBy == authedID:
-		// I already blocked them — idempotent success, no-op.
-	default:
+	case targetSees:
 		// accepted or pending (either direction) → convert to blocked.
 		if err := updateFriendshipBlock(ctx, tx, userA, userB, authedID); err != nil {
-			return nil, err
+			return nil, false, err
 		}
+	default:
+		// Already blocked, by either of us — leave the row alone.
+		//
+		// If THEY blocked ME this preserves no-leak (we don't reveal their
+		// block existed) and the unblock authority stays with the original
+		// blocker. Known limitation: if the other party later unblocks, the
+		// block is effectively gone for both parties; the single-row-per-pair
+		// model has no way to represent two simultaneous blocks. Acceptable at
+		// v1 scale. If I blocked them already, this is an idempotent no-op.
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return user, nil
+	return user, targetSees, nil
 }
 
 // Unblock removes a block — but only if the authed user was the original
@@ -698,6 +740,9 @@ func (h *Handler) Unblock(w http.ResponseWriter, r *http.Request) {
 		writeSendRequestError(w, actErr)
 		return
 	}
+	// Only the actor's own sockets: the blocked person never saw the block, so
+	// lifting it changes nothing they can read. Nudging them would announce it.
+	h.nudge(authedID)
 	httpx.WriteJSON(w, http.StatusOK, sendRequestResponse{
 		User:  user.public(),
 		State: responseStateUnblocked,

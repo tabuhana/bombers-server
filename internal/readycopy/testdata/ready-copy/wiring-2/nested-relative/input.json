@@ -1,0 +1,17 @@
+{
+  "kind": "game",
+  "manifest": {
+    "id": "fixture-nested",
+    "name": "Nested Fixture",
+    "version": "1.0.0",
+    "requiresApp": "0.4.0",
+    "entry": "main.js",
+    "modes": ["solo"]
+  },
+  "files": {
+    "main.js": "import { defineGame } from 'bombers';\nimport { a } from './lib/a';\n\nexport default defineGame({\n  modes: ['solo'],\n  start(ctx) {\n    ctx.frame(() => a());\n  },\n});\n",
+    "lib/a.js": "import { b } from '../util/b.js';\n\nexport function a() {\n  return b() + 1;\n}\n",
+    "util/b.js": "import data from './data.json';\n\nexport function b() {\n  return data.start;\n}\n",
+    "util/data.json": "{ \"start\": 41 }\n"
+  }
+}

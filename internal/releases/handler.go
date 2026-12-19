@@ -1,6 +1,7 @@
 package releases
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/tabuhana/bombers-server/internal/announce"
 	"github.com/tabuhana/bombers-server/internal/httpx"
 	"github.com/tabuhana/bombers-server/internal/logx"
 	"github.com/tabuhana/bombers-server/internal/media"
@@ -252,6 +254,9 @@ func (h *Handler) Publish(w http.ResponseWriter, r *http.Request) {
 	// Deliberately not fatal. The publish SUCCEEDED — refusing it because the
 	// tidying failed would be the tail wagging the dog, and the next publish
 	// prunes again anyway.
+	//
+	// No announce here: pruning only removes releases older than the newest
+	// KeepReleases, so what is offered does not change.
 	if gone, perr := PruneOld(r.Context(), h.pool, KeepReleases); perr != nil {
 		logx.Error("releases: prune: %v", perr)
 	} else {
@@ -338,6 +343,10 @@ func (h *Handler) PublishArtifact(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, "could not store artifact")
 		return
 	}
+	// This is the moment Latest starts offering the version, so this is when
+	// connected apps are told. Not in Publish: until the bytes land, Latest still
+	// offers the old release.
+	h.announceOffered(r.Context())
 
 	logx.Info("releases: published %s (%s, %d bytes)", rec.Version, rec.Artifact, len(data))
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
@@ -373,6 +382,33 @@ func (h *Handler) Unpublish(w http.ResponseWriter, r *http.Request) {
 	}
 	if removed {
 		logx.Info("releases: unpublished %s", version)
+		// Removing the offered release changes what Latest returns, so connected
+		// apps are told the new one (or nothing). A removal that matched no row
+		// changes nothing and announces nothing.
+		h.announceOffered(r.Context())
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"version": version, "removed": removed})
+}
+
+// announceOffered tells every connected app which release is now offered. It is
+// a hint, so it never fails the request that caused it: the publish or the
+// unpublish has already happened, and a missed push only means an app learns of
+// the change at its own next check.
+func (h *Handler) announceOffered(ctx context.Context) {
+	var version *string
+	rec, err := Latest(ctx, h.pool)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		// Nothing offered now: announce null, which apps read as "no update".
+	case err != nil:
+		// Without knowing what is offered there is nothing true to send.
+		logx.Error("releases: announce: read latest: %v", err)
+		return
+	default:
+		v := rec.Version
+		version = &v
+	}
+	if err := announce.Release(ctx, h.pool, version); err != nil {
+		logx.Error("releases: announce: %v", err)
+	}
 }

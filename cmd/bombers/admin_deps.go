@@ -73,9 +73,10 @@ func buildAdminDeps(
 		Version:   version,
 		Metrics:   requestMetrics,
 
-		NotifySockets: notifyHub.Sockets,
-		RoomsSockets:  roomsHandler.Sockets,
-		Online:        notifyHub.ConnectedAmong,
+		NotifySockets:  notifyHub.Sockets,
+		RoomsSockets:   roomsHandler.Sockets,
+		DroppedMarkers: notifyHub.DroppedMarkers,
+		Online:         notifyHub.ConnectedAmong,
 
 		Lists: []func(ctx context.Context) ([]types.StoreItem, error){
 			func(ctx context.Context) ([]types.StoreItem, error) { return apps.AdminItems(ctx, pool) },

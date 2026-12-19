@@ -57,9 +57,22 @@ const (
 // Nil means nobody is listening, which is how the tests build a handler.
 type Notify func(ownerID string, viewerIDs []string)
 
+// AboutNotify sends the `about` frame {"from": fromID} to those users when an
+// about-card was written or deleted. Injected from main like Notify, so profiles
+// never imports notify. Who is in userIDs is decided here (aboutRecipients), not
+// by the hub. Nil means nobody is listening.
+type AboutNotify func(userIDs []string, fromID string)
+
 type Handler struct {
-	pool   *pgxpool.Pool
-	notify Notify
+	pool        *pgxpool.Pool
+	notify      Notify
+	aboutNotify AboutNotify
+}
+
+// SetAboutNotify wires the about-card push. A setter rather than a NewHandler
+// argument so the constructor's callers don't change.
+func (h *Handler) SetAboutNotify(f AboutNotify) {
+	h.aboutNotify = f
 }
 
 func NewHandler(pool *pgxpool.Pool, notify Notify) *Handler {

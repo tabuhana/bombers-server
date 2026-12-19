@@ -65,8 +65,19 @@ func diffAt(got, want string) string {
 	return fmt.Sprintf("first difference at byte %d (got %d bytes, want %d)\n  got:  %s\n  want: %s", i, len(got), len(want), ctx(got), ctx(want))
 }
 
+// TestFixtures runs each wiring's folder (testdata/ready-copy/wiring-<n>) through
+// BuildFor(n, ...).
 func TestFixtures(t *testing.T) {
-	dirs, err := os.ReadDir(fixtureDir)
+	for _, wiring := range []int{1, 2} {
+		wiring := wiring
+		t.Run(fmt.Sprintf("wiring-%d", wiring), func(t *testing.T) {
+			runFixtures(t, wiring, filepath.Join(fixtureDir, fmt.Sprintf("wiring-%d", wiring)))
+		})
+	}
+}
+
+func runFixtures(t *testing.T, wiring int, root string) {
+	dirs, err := os.ReadDir(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +88,7 @@ func TestFixtures(t *testing.T) {
 		if !d.IsDir() {
 			continue
 		}
-		dir := filepath.Join(fixtureDir, d.Name())
+		dir := filepath.Join(root, d.Name())
 		t.Run(d.Name(), func(t *testing.T) {
 			raw, err := os.ReadFile(filepath.Join(dir, "input.json"))
 			if err != nil {
@@ -97,7 +108,7 @@ func TestFixtures(t *testing.T) {
 				}
 				return "", false, nil
 			}
-			cp, err := Build(Kind(in.Kind), bundle, 1, lookup)
+			cp, err := BuildFor(wiring, Kind(in.Kind), bundle, 1, lookup)
 
 			if _, refused := readExpected(t, filepath.Join(dir, "expected-error.txt")); refused {
 				var be *BuildError
@@ -107,6 +118,10 @@ func TestFixtures(t *testing.T) {
 				if len(be.Messages) == 0 {
 					t.Fatal("a BuildError with no messages")
 				}
+				// The refusal's text is not compared (the client and the server word
+				// it differently), but it is logged so a fixture's expected-error.txt
+				// can hold the words this builder really says.
+				t.Logf("refused: %s", be.Error())
 				return
 			}
 			if err != nil {
@@ -119,7 +134,7 @@ func TestFixtures(t *testing.T) {
 			if cp.Code != want {
 				t.Fatalf("code differs: %s", diffAt(cp.Code, want))
 			}
-			if cp.Contract != 1 || cp.Wiring != Wiring || cp.Esbuild != EsbuildVersion {
+			if cp.Contract != 1 || cp.Wiring != wiring || cp.Esbuild != EsbuildVersion {
 				t.Fatalf("stamps wrong: %+v", cp)
 			}
 			if cp.Parts == nil {
@@ -277,7 +292,6 @@ func TestBuildRefusals(t *testing.T) {
 		{"blank piece", App, app(`{"screen.jsx":"   \n"}`), nil, "screen.jsx"},
 		{"above the root", App, app(`{"screen.jsx":"import x from '../x';export default ()=>x"}`), nil, "doesn't match"},
 		{"matches nothing", App, app(`{"screen.jsx":"import x from './nope';export default ()=>x"}`), nil, "doesn't match"},
-		{"modal is dropped", App, app(`{"screen.jsx":"import m from './modal';export default ()=>m","modal.jsx":"export default 1"}`), nil, "doesn't match"},
 		{"engine import in an app", App, app(`{"screen.jsx":"import e from 'bombers/engine/2d';export default ()=>e"}`), nil, "bombers/engine/2d"},
 		{"syntax error", App, app(`{"screen.jsx":"export default ("}`), nil, "screen.jsx:1:"},
 		{"game no entry", Game, `{"manifest":{"id":"g","name":"G"},"files":{"readme.md":"x"}}`, nil, "no entry"},
@@ -286,17 +300,203 @@ func TestBuildRefusals(t *testing.T) {
 		{"game engine not published", Game, `{"manifest":{"id":"g","name":"G","requiresEngine":{"id":"eng"}},"files":{"index.js":"export default 1"}}`, none, `"eng"`},
 		{"game engine, no lookup", Game, `{"manifest":{"id":"g","name":"G","requiresEngine":{"id":"eng"}},"files":{"index.js":"export default 1"}}`, nil, `"eng"`},
 	}
+	// Wiring 1 only: it still drops modal.jsx, and keeps its old sentence.
+	w1 := []tc{
+		{"modal is dropped", App, app(`{"screen.jsx":"import m from './modal';export default ()=>m","modal.jsx":"export default 1"}`), nil, "doesn't match"},
+		{"no pieces, old sentence", App, app(`{"lib.js":"export const x=1"}`), nil, "a tile.jsx (its DEK tile) or a modal.jsx"},
+	}
+	// Wiring 2 only: the client's sentence, and no node.js entry.
+	const w2Sentence = "add a screen.jsx (the page it opens as) or a widget.jsx (its deck face)"
+	w2 := []tc{
+		{"no pieces, new sentence", App, app(`{"lib.js":"export const x=1"}`), nil, w2Sentence},
+		{"only a tile and a modal", App, app(`{"tile.jsx":"export default 1","modal.jsx":"export default 1"}`), nil, w2Sentence},
+		{"only a node.js", App, app(`{"node.js":"export default 1"}`), nil, w2Sentence},
+	}
+	run := func(wiring int, list []tc) {
+		for _, c := range list {
+			c := c
+			t.Run(fmt.Sprintf("w%d/%s", wiring, c.name), func(t *testing.T) {
+				_, err := BuildFor(wiring, c.kind, []byte(c.bundle), 1, c.lookup)
+				var be *BuildError
+				if !errors.As(err, &be) {
+					t.Fatalf("want a *BuildError, got %T: %v", err, err)
+				}
+				if !strings.Contains(be.Error(), c.want) {
+					t.Fatalf("messages %q lack %q", be.Messages, c.want)
+				}
+			})
+		}
+	}
+	run(1, cases)
+	run(2, cases)
+	run(1, w1)
+	run(2, w2)
+}
+
+// The wiring-2 entry, derived by hand from the client's synthesizeEntry
+// (compile.ts): defineApp, no size line, no trailing newline.
+func TestWiring2EntryText(t *testing.T) {
+	manifest := func(raw string) map[string]json.RawMessage {
+		m := map[string]json.RawMessage{}
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	m := manifest(`{"id":"a","name":"A \"x\"","description":"d"}`)
+
+	screenOnly := strings.Join([]string{
+		`import { defineApp } from 'bombers';`,
+		`import * as __screenModule from './screen.jsx';`,
+		`const __screen = __screenModule.screen ?? __screenModule.default;`,
+		`if (typeof __screen !== 'function') throw new Error("screen.jsx must export a function named 'screen' (or a default export)");`,
+		`export default defineApp({`,
+		`  id: "a",`,
+		`  name: "A \"x\"",`,
+		`  description: "d",`,
+		`  screen: __screen,`,
+		`});`,
+	}, "\n")
+	widgetOnly := strings.Join([]string{
+		`import { defineApp } from 'bombers';`,
+		`import * as __widgetModule from './widget.js';`,
+		`const __widget = __widgetModule.widget ?? __widgetModule.default;`,
+		`if (typeof __widget !== 'function') throw new Error("widget.js must export a function named 'widget' (or a default export)");`,
+		`export default defineApp({`,
+		`  id: "a",`,
+		`  name: "A \"x\"",`,
+		`  description: "d",`,
+		`  widget: __widget,`,
+		`});`,
+	}, "\n")
+	all := strings.Join([]string{
+		`import { defineApp } from 'bombers';`,
+		`import * as __screenModule from './screen.jsx';`,
+		`const __screen = __screenModule.screen ?? __screenModule.default;`,
+		`if (typeof __screen !== 'function') throw new Error("screen.jsx must export a function named 'screen' (or a default export)");`,
+		`import * as __widgetModule from './widget.jsx';`,
+		`const __widget = __widgetModule.widget ?? __widgetModule.default;`,
+		`if (typeof __widget !== 'function') throw new Error("widget.jsx must export a function named 'widget' (or a default export)");`,
+		`import * as __shareModule from './share.js';`,
+		`const __share = __shareModule.share ?? __shareModule.default;`,
+		`if (!__share || typeof __share !== 'object' || Array.isArray(__share)) throw new Error("share.js must export an object named 'share' (or a default export), e.g. { sessions: ({ from, to, storage }) => [] }");`,
+		`for (const __stream of Object.keys(__share)) {`,
+		`  if (typeof __share[__stream] !== 'function') throw new Error("share.js: every stream must be a function" + ' — "' + __stream + '" is not');`,
+		`}`,
+		`export default defineApp({`,
+		`  id: "a",`,
+		`  name: "A \"x\"",`,
+		`  description: "d",`,
+		`  screen: __screen,`,
+		`  widget: __widget,`,
+		`  share: __share,`,
+		`});`,
+	}, "\n")
+
+	cases := []struct {
+		name  string
+		found map[string]string
+		want  string
+	}{
+		{"screen only", map[string]string{"screen": "screen.jsx"}, screenOnly},
+		{"widget only", map[string]string{"widget": "widget.js"}, widgetOnly},
+		{"screen widget share", map[string]string{"screen": "screen.jsx", "widget": "widget.jsx", "share": "share.js"}, all},
+	}
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			_, err := Build(c.kind, []byte(c.bundle), 1, c.lookup)
-			var be *BuildError
-			if !errors.As(err, &be) {
-				t.Fatalf("want a *BuildError, got %T: %v", err, err)
-			}
-			if !strings.Contains(be.Error(), c.want) {
-				t.Fatalf("messages %q lack %q", be.Messages, c.want)
-			}
-		})
+		got, err := synthesizeEntry2(m, c.found)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if got != c.want {
+			t.Errorf("%s: %s", c.name, diffAt(got, c.want))
+		}
+	}
+
+	// No size, modalSize or edgeToEdge, even when the manifest has them.
+	got, err := synthesizeEntry2(manifest(`{"id":"a","name":"A","modalSize":{"w":1,"h":2},"edgeToEdge":true}`), map[string]string{"screen": "screen.jsx"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"size:", "modalSize", "edgeToEdge", "defineNode"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("wiring 2 entry has %q:\n%s", bad, got)
+		}
+	}
+}
+
+// A tile.jsx, modal.jsx, commands.js and node.js beside a screen are ordinary
+// files on wiring 2: not in the entry, and not bundled unless imported.
+func TestWiring2OrdinaryPieces(t *testing.T) {
+	files := map[string]string{
+		"screen.jsx":  "export function screen() { return 1; }\n",
+		"tile.jsx":    "export default function tile() { return 'TILEMARK'; }\n",
+		"modal.jsx":   "export default function modal() { return 'MODALMARK'; }\n",
+		"commands.js": "export const commands = ['COMMANDSMARK'];\n",
+		"offers.js":   "export const offers = {};\n",
+		"node.js":     "export default 'NODEMARK';\n",
+	}
+	manifest := map[string]json.RawMessage{"id": json.RawMessage(`"a"`), "name": json.RawMessage(`"A"`)}
+	_, virtual, err := appEntry2(manifest, files)
+	if err != nil || virtual == nil {
+		t.Fatalf("appEntry2: %v", err)
+	}
+	for _, name := range []string{"tile", "modal", "commands", "offers", "node"} {
+		if strings.Contains(*virtual, name) {
+			t.Errorf("the entry mentions %q:\n%s", name, *virtual)
+		}
+	}
+	filesJSON, _ := json.Marshal(files)
+	bundle := `{"manifest":{"id":"a","name":"A"},"files":` + string(filesJSON) + `}`
+	cp, err := BuildFor(2, App, []byte(bundle), 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mark := range []string{"TILEMARK", "MODALMARK", "COMMANDSMARK", "NODEMARK"} {
+		if strings.Contains(cp.Code, mark) {
+			t.Errorf("an unimported file %s was bundled", mark)
+		}
+	}
+
+	// An import makes one part of the build, modal.jsx included (wiring 1 would refuse it).
+	files["screen.jsx"] = "import m from './modal';export function screen() { return m(); }\n"
+	filesJSON, _ = json.Marshal(files)
+	bundle = `{"manifest":{"id":"a","name":"A"},"files":` + string(filesJSON) + `}`
+	cp, err = BuildFor(2, App, []byte(bundle), 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cp.Code, "MODALMARK") {
+		t.Error("an imported modal.jsx should be bundled on wiring 2")
+	}
+}
+
+// Wiring 1 is frozen at the 0.4.3 rules: defineNode, the size line and the
+// tile/modal/commands/offers pieces. This pins today's text for a screen-only app.
+func TestWiring1EntryFrozen(t *testing.T) {
+	manifest := map[string]json.RawMessage{"id": json.RawMessage(`"a"`), "name": json.RawMessage(`"A"`)}
+	_, virtual, err := appEntry(manifest, map[string]string{"screen.jsx": "export function screen() {}\n"})
+	if err != nil || virtual == nil {
+		t.Fatalf("appEntry: %v", err)
+	}
+	want := strings.Join([]string{
+		`import { defineNode } from 'bombers';`,
+		`import * as __screenModule from './screen.jsx';`,
+		`const __screen = __screenModule.screen ?? __screenModule.default;`,
+		`if (typeof __screen !== 'function') throw new Error("screen.jsx must export a function named 'screen' (or a default export)");`,
+		`export default defineNode({`,
+		`  id: "a",`,
+		`  name: "A",`,
+		`  size: { w: 16, h: 9 },`,
+		`  screen: __screen,`,
+		`});`,
+	}, "\n")
+	if *virtual != want {
+		t.Fatalf("wiring 1 entry changed: %s", diffAt(*virtual, want))
+	}
+	// A non-blank node.js is still wiring 1's whole entry.
+	e, v, err := appEntry(manifest, map[string]string{"node.js": "export default 1"})
+	if err != nil || e != "node.js" || v != nil {
+		t.Fatalf("node.js entry: %q %v %v", e, v, err)
 	}
 }
 

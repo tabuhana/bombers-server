@@ -1,0 +1,14 @@
+{
+  "kind": "game",
+  "manifest": {
+    "id": "fixture-cjs",
+    "name": "CommonJS Fixture",
+    "version": "1.0.0",
+    "requiresApp": "0.4.0",
+    "modes": ["solo"]
+  },
+  "files": {
+    "index.js": "import { defineGame } from 'bombers';\nimport helpers from './helpers.js';\n\nexport default defineGame({\n  modes: ['solo'],\n  start(ctx) {\n    ctx.frame(() => helpers.tick(ctx));\n  },\n});\n",
+    "helpers.js": "const LIMIT = 10;\n\nfunction tick(ctx) {\n  return Math.min(LIMIT, (ctx.count || 0) + 1);\n}\n\nmodule.exports = { tick, LIMIT };\n"
+  }
+}

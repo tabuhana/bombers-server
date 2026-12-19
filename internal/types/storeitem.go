@@ -26,4 +26,16 @@ type StoreItem struct {
 	SourceDeletable bool      `json:"source_deletable"` // apps/games only
 	Installs        int       `json:"installs"`         // distinct people with it installed (devices seen in the last 90 days)
 	UpdatedAt       time.Time `json:"updated_at"`
+	// Pending is a staged publish that has not gone live yet (null when none), so
+	// one that stopped halfway is visible and not silent.
+	Pending *PendingPublish `json:"pending"`
+}
+
+// PendingPublish is an open stage: the version waiting, how many of its declared
+// files have arrived, and when step 1 happened.
+type PendingPublish struct {
+	Version   string    `json:"version"`
+	Received  int       `json:"received"`
+	Declared  int       `json:"declared"`
+	CreatedAt time.Time `json:"created_at"`
 }
