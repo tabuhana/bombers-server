@@ -45,7 +45,7 @@ func builtins() []command {
 		{name: "unpublish", help: "unpublish <id> — remove a node from the store", run: runUnpublish},
 		{name: "games", aliases: []string{"activities"}, help: "list published games", run: runGames},
 		{name: "publish-game", help: "publish-game <folder> [--contract N] — build and publish a game (manifest.json + source + assets/); contract defaults to 1; nothing is stored if it won't build", run: runPublishGame},
-		{name: "rebuild", help: "rebuild — rebuild every app and game ready copy from its kept source", run: runRebuild},
+		{name: "rebuild", help: "rebuild — rebuild every app, engine and game ready copy from its kept source", run: runRebuild},
 		{name: "unpublish-game", help: "unpublish-game <id> — remove a game and its assets", run: runUnpublishGame},
 		{name: "packs", help: "list published look-and-feel packs", run: runPacks},
 		{name: "publish-pack", help: "publish-pack <folder> — publish a theme or sound pack (pack.json + sounds/)", run: runPublishPack},

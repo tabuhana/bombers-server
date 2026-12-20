@@ -11,6 +11,16 @@ One folder per wiring; `TestFixtures` builds each case with `BuildFor(<wiring>, 
   wirings, so the game cases are the same files in both folders, and
   `unknown-import-fails` only checks that the build is refused.
 
+The two engine cases (`engine-core-and-part`, `engine-imports-bombers`) are in
+`wiring-2/` only: engines have no ready copy under wiring 1, so a wiring-1 pass skips
+any `"kind": "engine"` case. An engine case holds `expected.js` (the core's code,
+exactly) and `expected-engine-parts.json` (one line of JSON: part name to that part's
+built code, keys sorted, trailing newline), compared byte for byte against the JSON of
+`Copy.EngineParts`. A refused engine case has `expected-error.txt`, which, like every
+refused case, only has to be refused: the build must be a `*BuildError`, its text is
+not compared. All five files are copied byte for byte from the client's
+`scripts/fixtures/ready-copy`.
+
 `app-ordinary-pieces` (a screen that imports `./modal`, plus a `commands.js` and a
 `tile.jsx` nothing imports) is in both folders. Under wiring 2 it builds and holds
 only the screen and the modal. Under wiring 1 it is REFUSED, and that is the frozen

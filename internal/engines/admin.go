@@ -4,22 +4,29 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/tabuhana/bombers-server/internal/media"
+	"github.com/tabuhana/bombers-server/internal/readycopy"
 	"github.com/tabuhana/bombers-server/internal/types"
 )
 
-// The admin data view. Engines have no ready copy, so source_bytes is the
-// stored bundle's text length, ready_bytes is 0 and the contract is null; the
-// asset figures come from engine_assets. READ ONLY: nothing here changes how an
-// engine is published or served.
+// The admin data view. source_bytes is the stored bundle's text length,
+// ready_bytes the compiled code's length summed over ALL the engine's copies (it
+// is database bytes), and the asset figures come from engine_assets. has_ready,
+// wiring and esbuild describe the copy for the NEWEST wiring. READ ONLY: nothing
+// here changes how an engine is published or served.
 const adminItemsSQL = `
 SELECT e.id, e.name, e.version, octet_length(e.bundle::text)::bigint,
-       COALESCE(s.bytes, 0), COALESCE(s.n, 0), e.updated_at
+       COALESCE((SELECT SUM(octet_length(rc.code)) FROM engine_ready_copies rc WHERE rc.engine_id = e.id), 0)::bigint,
+       COALESCE(s.bytes, 0), COALESCE(s.n, 0),
+       n.engine_id IS NOT NULL, n.wiring::text, n.esbuild,
+       e.contract, e.updated_at
 FROM engines e
+LEFT JOIN engine_ready_copies n ON n.engine_id = e.id AND n.wiring = $1
 LEFT JOIN (
   SELECT engine_id, SUM(size_bytes)::bigint AS bytes, COUNT(*)::int AS n
   FROM engine_assets GROUP BY engine_id
@@ -45,7 +52,7 @@ func AdminItems(ctx context.Context, db dbExecutor) ([]types.StoreItem, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.Query(ctx, adminItemsSQL)
+	rows, err := db.Query(ctx, adminItemsSQL, readycopy.Wiring)
 	if err != nil {
 		return nil, fmt.Errorf("list engine items: %w", err)
 	}
@@ -53,13 +60,33 @@ func AdminItems(ctx context.Context, db dbExecutor) ([]types.StoreItem, error) {
 	out := []types.StoreItem{}
 	for rows.Next() {
 		it := types.StoreItem{Kind: "engines"}
-		if err := rows.Scan(&it.ID, &it.Name, &it.Version, &it.SourceBytes, &it.AssetBytes, &it.AssetCount, &it.UpdatedAt); err != nil {
+		var wiring, esb *string
+		var contract int
+		if err := rows.Scan(&it.ID, &it.Name, &it.Version, &it.SourceBytes, &it.ReadyBytes,
+			&it.AssetBytes, &it.AssetCount, &it.HasReady, &wiring, &esb,
+			&contract, &it.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan engine item: %w", err)
 		}
+		it.Contract = &contract
+		it.ReadyStale = it.HasReady && storedStale(wiring, esb)
+		it.CanRebuild = true // an engine's source is never freed, so there is always one to build from
 		it.Pending = pending[it.ID]
 		out = append(out, it)
 	}
 	return out, rows.Err()
+}
+
+// storedStale applies readycopy.Stale to the two fields the admin query lifts
+// out of a copy, so the listing never has to load the code itself.
+func storedStale(wiring, esbuild *string) bool {
+	if wiring == nil || esbuild == nil {
+		return true
+	}
+	w, err := strconv.Atoi(*wiring)
+	if err != nil {
+		return true
+	}
+	return readycopy.Stale(readycopy.Copy{Wiring: w, Esbuild: *esbuild})
 }
 
 // pendingByEngine maps engine id to its pending publish, so a publish that
@@ -83,13 +110,14 @@ func pendingByEngine(ctx context.Context, db dbExecutor) (map[string]*types.Pend
 }
 
 // RemoveWithFreed unpublishes an engine and its stored art, reporting the bytes
-// that went (source + asset bytes, measured BEFORE deleting). Idempotent like
+// that went (source + ready copies + asset bytes, measured BEFORE deleting). Idempotent like
 // Unpublish: removed is false when nothing was there. A pending stage goes with
 // the engine (rows and bytes); its bytes count toward freed only for the files
 // that had really arrived (received_at set), since those are what is in storage.
 func RemoveWithFreed(ctx context.Context, pool *pgxpool.Pool, storage media.Store, id string) (removed bool, freed int64, err error) {
 	err = pool.QueryRow(ctx, `
 SELECT octet_length(e.bundle::text)::bigint
+     + COALESCE((SELECT SUM(octet_length(code)) FROM engine_ready_copies WHERE engine_id = e.id), 0)::bigint
      + COALESCE((SELECT SUM(size_bytes) FROM engine_assets WHERE engine_id = e.id), 0)::bigint
      + COALESCE((SELECT SUM(sa.size) FROM engine_stage_assets sa JOIN engine_stages st ON st.stage_id = sa.stage_id
                  WHERE st.engine_id = e.id AND sa.received_at IS NOT NULL), 0)::bigint

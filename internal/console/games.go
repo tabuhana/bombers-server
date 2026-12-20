@@ -25,7 +25,7 @@ func (c *Console) engineTypes(ctx context.Context, id string) (string, bool, err
 	return engines.TypeOf(ctx, c.pool, id)
 }
 
-// runRebuild rebuilds every app and game ready copy from its kept source.
+// runRebuild rebuilds every app, engine and game ready copy from its kept source.
 // Builds can take a while, so it runs under its own generous deadline rather
 // than the console's short per-command one.
 func runRebuild(_ context.Context, c *Console, _ []string) error {
@@ -41,6 +41,12 @@ func runRebuild(_ context.Context, c *Console, _ []string) error {
 		return fmt.Errorf("apps: %w", err)
 	}
 	fmt.Fprintf(c.out, "  apps: built %d, failed %d\n", built, failed)
+
+	built, failed, err = engines.RebuildStale(ctx, c.pool, true, wirings)
+	if err != nil {
+		return fmt.Errorf("engines: %w", err)
+	}
+	fmt.Fprintf(c.out, "  engines: built %d, failed %d\n", built, failed)
 
 	built, failed, err = activities.RebuildStale(ctx, c.pool, true, wirings, c.engineTypes)
 	if err != nil {

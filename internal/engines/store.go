@@ -13,6 +13,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/tabuhana/bombers-server/internal/announce"
+	"github.com/tabuhana/bombers-server/internal/logx"
+	"github.com/tabuhana/bombers-server/internal/readycopy"
 	"github.com/tabuhana/bombers-server/internal/staging"
 )
 
@@ -213,20 +215,160 @@ func Bundle(ctx context.Context, db dbExecutor, id string) (json.RawMessage, err
 	return bundle, nil
 }
 
+// ── ready copies ─────────────────────────────────────────────────────────────
+//
+// An engine has ONE COPY PER WIRING in engine_ready_copies (primary key engine_id
+// + wiring), for wirings from readycopy.FirstEngineWiring up: a client from 0.4.5
+// installs the compiled engine instead of compiling the source itself, and an
+// older client sees no copy and compiles as it always did.
+
+// BundleAndReady returns the stored source and the ready copy of one wiring
+// beside it (nil when the engine has no copy of that wiring), or pgx.ErrNoRows
+// for an unknown id.
+func BundleAndReady(ctx context.Context, db dbExecutor, id string, wiring int) (bundle, ready json.RawMessage, err error) {
+	var c copyColumns
+	if err := db.QueryRow(ctx, `
+SELECT e.bundle, c.contract, c.esbuild, c.code, c.parts, c.engine_parts
+FROM engines e
+LEFT JOIN engine_ready_copies c ON c.engine_id = e.id AND c.wiring = $2
+WHERE e.id = $1`, id, wiring).Scan(&bundle, &c.contract, &c.esbuild, &c.code, &c.parts, &c.engineParts); err != nil {
+		return nil, nil, err
+	}
+	ready, err = c.wire(wiring)
+	return bundle, ready, err
+}
+
+// ReadyCopy returns the engine's version and its copy of one wiring (nil when it
+// has none), or pgx.ErrNoRows for an unknown id.
+func ReadyCopy(ctx context.Context, db dbExecutor, id string, wiring int) (version string, ready json.RawMessage, err error) {
+	var c copyColumns
+	if err := db.QueryRow(ctx, `
+SELECT e.version, c.contract, c.esbuild, c.code, c.parts, c.engine_parts
+FROM engines e
+LEFT JOIN engine_ready_copies c ON c.engine_id = e.id AND c.wiring = $2
+WHERE e.id = $1`, id, wiring).Scan(&version, &c.contract, &c.esbuild, &c.code, &c.parts, &c.engineParts); err != nil {
+		return "", nil, err
+	}
+	ready, err = c.wire(wiring)
+	return version, ready, err
+}
+
+// copyColumns is one copy's columns as a LEFT JOIN yields them: all nil when the
+// engine has no copy of the wiring asked for.
+type copyColumns struct {
+	contract    *int
+	esbuild     *string
+	code        *string
+	parts       []byte
+	engineParts []byte
+}
+
+// wire is the copy as the wire object (code, contract, wiring, esbuild, parts,
+// engineParts), or nil when there is none. engineParts is ALWAYS present on an
+// engine's copy, `{}` when it has none.
+func (c copyColumns) wire(wiring int) (json.RawMessage, error) {
+	if c.code == nil || c.contract == nil || c.esbuild == nil {
+		return nil, nil
+	}
+	cp := readycopy.Copy{Code: *c.code, Contract: *c.contract, Wiring: wiring, Esbuild: *c.esbuild, Parts: []string{}}
+	if len(c.parts) > 0 {
+		if err := json.Unmarshal(c.parts, &cp.Parts); err != nil {
+			return nil, fmt.Errorf("decode stored parts: %w", err)
+		}
+	}
+	ep := map[string]string{}
+	if len(c.engineParts) > 0 {
+		if err := json.Unmarshal(c.engineParts, &ep); err != nil {
+			return nil, fmt.Errorf("decode stored engine parts: %w", err)
+		}
+		if ep == nil {
+			ep = map[string]string{}
+		}
+	}
+	cp.EngineParts = &ep
+	return marshalCopy(cp)
+}
+
+// marshalCopy encodes a copy as its wire object, with Parts never nil so it
+// always carries an array and EngineParts never nil so an engine's copy always
+// carries its object.
+func marshalCopy(c readycopy.Copy) ([]byte, error) {
+	if c.Parts == nil {
+		c.Parts = []string{}
+	}
+	if c.EngineParts == nil {
+		ep := map[string]string{}
+		c.EngineParts = &ep
+	}
+	b, err := json.Marshal(c)
+	if err != nil {
+		return nil, fmt.Errorf("encode ready copy: %w", err)
+	}
+	return b, nil
+}
+
+const insertCopySQL = `
+INSERT INTO engine_ready_copies (engine_id, wiring, contract, esbuild, code, parts, engine_parts, built_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+ON CONFLICT (engine_id, wiring) DO UPDATE SET
+  contract = EXCLUDED.contract, esbuild = EXCLUDED.esbuild,
+  code = EXCLUDED.code, parts = EXCLUDED.parts, engine_parts = EXCLUDED.engine_parts,
+  built_at = now()
+`
+
+func partsJSON(c readycopy.Copy) ([]byte, error) {
+	if c.Parts == nil {
+		c.Parts = []string{}
+	}
+	return json.Marshal(c.Parts)
+}
+
+// enginePartsJSON is the copy's engine parts as the JSON object stored beside it,
+// `{}` when it has none.
+func enginePartsJSON(c readycopy.Copy) ([]byte, error) {
+	if c.EngineParts == nil || *c.EngineParts == nil {
+		return []byte("{}"), nil
+	}
+	return json.Marshal(*c.EngineParts)
+}
+
+// storeCopy writes one copy's row inside a transaction (or any executor).
+func storeCopy(ctx context.Context, db dbExecutor, engineID string, c readycopy.Copy) error {
+	parts, err := partsJSON(c)
+	if err != nil {
+		return fmt.Errorf("encode parts: %w", err)
+	}
+	engineParts, err := enginePartsJSON(c)
+	if err != nil {
+		return fmt.Errorf("encode engine parts: %w", err)
+	}
+	if _, err := db.Exec(ctx, insertCopySQL, engineID, c.Wiring, c.Contract, c.Esbuild, c.Code, parts, engineParts); err != nil {
+		return fmt.Errorf("store copy (wiring %d): %w", c.Wiring, err)
+	}
+	return nil
+}
+
+// A REPUBLISH REPLACES THE SOURCE AND EVERY READY COPY TOGETHER, in one
+// transaction: the new source is the one the new copies were built from, so the
+// two can never describe different code.
+//
 // asset_set = NULL: this is the LEGACY publish (no staged_assets), whose files
 // are PUT afterwards into the flat layout engines/<id>/<path>, so that is what
 // must be served. A staged publish sets asset_set to its stage id instead
 // (commitUpsertSQL in staged.go).
 const upsertSQL = `
-INSERT INTO engines (id, name, version, bundle, updated_at, asset_set)
-VALUES ($1, $2, $3, $4, now(), NULL)
+INSERT INTO engines (id, name, version, bundle, contract, updated_at, asset_set)
+VALUES ($1, $2, $3, $4, $5, now(), NULL)
 ON CONFLICT (id) DO UPDATE SET
   name = EXCLUDED.name, version = EXCLUDED.version,
-  bundle = EXCLUDED.bundle, updated_at = now(), asset_set = NULL
+  bundle = EXCLUDED.bundle, contract = EXCLUDED.contract,
+  updated_at = now(), asset_set = NULL
 `
 
 // PublishBundle validates a raw {manifest, files} bundle and publishes (or
-// replaces) it in the store, keyed by its manifest id.
+// replaces) it in the store, keyed by its manifest id. It builds no ready copy
+// and stores contract 1 (what every client has spoken so far); the HTTP publish
+// goes through PublishLegacy and the staged one through Stage.
 //
 // THE ID IS NOT CHECKED AGAINST ANY OTHER STORE, deliberately. Two tables, two
 // ids, and the caller says which store it is asking about.
@@ -235,7 +377,7 @@ func PublishBundle(ctx context.Context, db dbExecutor, raw []byte) (BundleInfo, 
 	if err != nil {
 		return BundleInfo{}, err
 	}
-	if _, err := db.Exec(ctx, upsertSQL, info.ID, info.Name, info.Version, raw); err != nil {
+	if _, err := db.Exec(ctx, upsertSQL, info.ID, info.Name, info.Version, raw, 1); err != nil {
 		return BundleInfo{}, fmt.Errorf("publish %s: %w", info.ID, err)
 	}
 	return info, nil
@@ -250,12 +392,16 @@ type LegacyOld struct {
 	Stage string
 }
 
-// PublishLegacy is PublishBundle for the publish an old client makes (no
-// staged_assets): live at once, no push (see the handler for why), and it reports
-// what it displaced. In the same transaction it points the item back at the flat
-// layout (asset_set = NULL, in upsertSQL) and deletes the engine's pending stage,
-// so a stage from a newer client can never commit over this publish later.
-func PublishLegacy(ctx context.Context, pool *pgxpool.Pool, info BundleInfo, raw []byte) (LegacyOld, error) {
+// PublishLegacy stores an already-validated, already-built bundle for the publish
+// an old client makes (no staged_assets): live at once, no push (see the handler
+// for why), with a copy per wiring in `copies`, and it reports what it displaced.
+// The handler validates with parseBundle and builds first, so a source that will
+// not build is never stored. The engine's copy rows are REPLACED (deleted, then
+// inserted): a wiring no longer built is not left holding the old code. In the
+// same transaction it points the item back at the flat layout (asset_set = NULL,
+// in upsertSQL) and deletes the engine's pending stage, so a stage from a newer
+// client can never commit over this publish later.
+func PublishLegacy(ctx context.Context, pool *pgxpool.Pool, info BundleInfo, raw []byte, contract int, copies []readycopy.Copy) (LegacyOld, error) {
 	var old LegacyOld
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -273,13 +419,148 @@ func PublishLegacy(ctx context.Context, pool *pgxpool.Pool, info BundleInfo, raw
 	if err := tx.QueryRow(ctx, deleteStageForEngineSQL, info.ID).Scan(&old.Stage); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return old, fmt.Errorf("publish %s: clear pending stage: %w", info.ID, err)
 	}
-	if _, err := tx.Exec(ctx, upsertSQL, info.ID, info.Name, info.Version, raw); err != nil {
+	if _, err := tx.Exec(ctx, upsertSQL, info.ID, info.Name, info.Version, raw, contract); err != nil {
 		return old, fmt.Errorf("publish %s: %w", info.ID, err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM engine_ready_copies WHERE engine_id = $1`, info.ID); err != nil {
+		return old, fmt.Errorf("publish %s: clear copies: %w", info.ID, err)
+	}
+	for _, c := range copies {
+		if err := storeCopy(ctx, tx, info.ID, c); err != nil {
+			return old, fmt.Errorf("publish %s: %w", info.ID, err)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return LegacyOld{}, err
 	}
 	return old, nil
+}
+
+// RebuildStale builds the ready copies every engine is missing or has stale, for
+// each wiring in `wirings` that engines are built for (from
+// readycopy.FirstEngineWiring; the newest is always included; or every one of
+// them when force).
+//
+// The engine's STORED contract is used and never changed: the number belongs to
+// the publishing client. A build that fails is logged, counted, and leaves the
+// old copy exactly where it was, so a bad source never costs anyone a working
+// engine. A wiring not in `wirings` is neither built nor touched.
+func RebuildStale(ctx context.Context, pool *pgxpool.Pool, force bool, wirings []int) (built, failed int, err error) {
+	wirings = readycopy.EngineWirings(readycopy.WithNewest(wirings))
+	type candidate struct {
+		id       string
+		contract int
+		wiring   int
+	}
+	rows, err := pool.Query(ctx, `SELECT id, contract FROM engines ORDER BY id`)
+	if err != nil {
+		return 0, 0, fmt.Errorf("list engines to rebuild: %w", err)
+	}
+	type item struct {
+		id       string
+		contract int
+	}
+	var items []item
+	for rows.Next() {
+		var it item
+		if err := rows.Scan(&it.id, &it.contract); err != nil {
+			rows.Close()
+			return 0, 0, fmt.Errorf("scan engine to rebuild: %w", err)
+		}
+		items = append(items, it)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, 0, fmt.Errorf("iterate engines to rebuild: %w", err)
+	}
+	have, err := storedEsbuilds(ctx, pool)
+	if err != nil {
+		return 0, 0, err
+	}
+	var todo []candidate
+	for _, it := range items {
+		for _, w := range readycopy.NeedsBuild(wirings, have[it.id], force) {
+			todo = append(todo, candidate{it.id, it.contract, w})
+		}
+	}
+
+	// Rows are closed before any build starts: a build can take a while and the
+	// connection should not be held for it.
+	for _, c := range todo {
+		if err := ctx.Err(); err != nil {
+			return built, failed, err
+		}
+		var bundle json.RawMessage
+		if err := pool.QueryRow(ctx, `SELECT bundle FROM engines WHERE id = $1`, c.id).Scan(&bundle); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue // unpublished since the list
+			}
+			logx.Warn("engines: rebuild %s: read source: %v", c.id, err)
+			failed++
+			continue
+		}
+		cp, berr := readycopy.BuildFor(c.wiring, readycopy.Engine, bundle, c.contract, nil)
+		if berr != nil {
+			logx.Warn("engines: rebuild %s (wiring %d): %v", c.id, c.wiring, berr)
+			failed++
+			continue
+		}
+		parts, perr := partsJSON(cp)
+		if perr != nil {
+			logx.Warn("engines: rebuild %s (wiring %d): %v", c.id, c.wiring, perr)
+			failed++
+			continue
+		}
+		engineParts, perr := enginePartsJSON(cp)
+		if perr != nil {
+			logx.Warn("engines: rebuild %s (wiring %d): %v", c.id, c.wiring, perr)
+			failed++
+			continue
+		}
+		// Only if the source it was built from is still the source: a republish
+		// that landed mid-build has its own, newer copies and wins.
+		tag, uerr := pool.Exec(ctx, `
+INSERT INTO engine_ready_copies (engine_id, wiring, contract, esbuild, code, parts, engine_parts, built_at)
+SELECT id, $2::int, $3::int, $4::text, $5::text, $6::jsonb, $7::jsonb, now() FROM engines
+WHERE id = $1 AND bundle = $8::jsonb
+ON CONFLICT (engine_id, wiring) DO UPDATE SET
+  contract = EXCLUDED.contract, esbuild = EXCLUDED.esbuild,
+  code = EXCLUDED.code, parts = EXCLUDED.parts, engine_parts = EXCLUDED.engine_parts,
+  built_at = now()`,
+			c.id, c.wiring, c.contract, cp.Esbuild, cp.Code, parts, engineParts, []byte(bundle))
+		if uerr != nil {
+			logx.Warn("engines: rebuild %s (wiring %d): store copy: %v", c.id, c.wiring, uerr)
+			failed++
+			continue
+		}
+		if tag.RowsAffected() > 0 {
+			built++
+		}
+	}
+	return built, failed, nil
+}
+
+// storedEsbuilds is, per engine id, the compiler each stored copy was built with,
+// keyed by wiring. Only the compiler is read, never the code.
+func storedEsbuilds(ctx context.Context, pool *pgxpool.Pool) (map[string]map[int]string, error) {
+	rows, err := pool.Query(ctx, `SELECT engine_id, wiring, esbuild FROM engine_ready_copies`)
+	if err != nil {
+		return nil, fmt.Errorf("list stored engine copies: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]map[int]string{}
+	for rows.Next() {
+		var id, esb string
+		var w int
+		if err := rows.Scan(&id, &w, &esb); err != nil {
+			return nil, fmt.Errorf("scan stored engine copy: %w", err)
+		}
+		if out[id] == nil {
+			out[id] = map[int]string{}
+		}
+		out[id][w] = esb
+	}
+	return out, rows.Err()
 }
 
 // Unpublish removes an engine from the store, and its pending stage if it has

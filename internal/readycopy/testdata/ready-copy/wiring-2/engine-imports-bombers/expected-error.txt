@@ -1,0 +1,1 @@
+project:index.ts:1 — an engine can't import "bombers" — it can import 'react' and its own './files' only

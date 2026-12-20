@@ -1,8 +1,8 @@
 package engines
 
 // STAGED PUBLISH for the engine store (docs/pushes-and-wiring-2.md, section d).
-// A parallel copy of internal/apps/staged.go, without the ready copies and the
-// contract: an engine has neither, so its stage is the bundle alone.
+// A parallel copy of internal/apps/staged.go: a stage carries the bundle, the
+// publishing client's contract and the ready copies built at step 1.
 //
 // Step 1 of a publish (Stage) declares every file that will follow and writes a
 // pending stage; nothing live changes. Each file is PUT into the stage's own set
@@ -11,6 +11,7 @@ package engines
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/tabuhana/bombers-server/internal/announce"
 	"github.com/tabuhana/bombers-server/internal/logx"
 	"github.com/tabuhana/bombers-server/internal/media"
+	"github.com/tabuhana/bombers-server/internal/readycopy"
 	"github.com/tabuhana/bombers-server/internal/staging"
 )
 
@@ -70,6 +72,37 @@ type ReceiveResult struct {
 	AlreadyLive bool
 }
 
+// ── copies as JSON ───────────────────────────────────────────────────────────
+
+// encodeCopies stores built copies in engine_stages.copies. Parts is never null
+// in the stored form, the same rule marshalCopy keeps for the wire; an engine's
+// engineParts rides along because it is a field of the copy.
+func encodeCopies(copies []readycopy.Copy) ([]byte, error) {
+	out := make([]readycopy.Copy, len(copies))
+	for i, c := range copies {
+		if c.Parts == nil {
+			c.Parts = []string{}
+		}
+		out[i] = c
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return nil, fmt.Errorf("encode stage copies: %w", err)
+	}
+	return b, nil
+}
+
+func decodeCopies(raw []byte) ([]readycopy.Copy, error) {
+	var out []readycopy.Copy
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("decode stage copies: %w", err)
+	}
+	return out, nil
+}
+
 // ── SQL ──────────────────────────────────────────────────────────────────────
 
 // stageLockSQL is taken first by Stage. The sweep holds the SAME lock (taken
@@ -85,8 +118,8 @@ const sweepUnlockSQL = `SELECT pg_advisory_unlock($1::bigint)`
 const deleteStageForEngineSQL = `DELETE FROM engine_stages WHERE engine_id = $1 RETURNING stage_id`
 
 const insertStageSQL = `
-INSERT INTO engine_stages (stage_id, engine_id, name, version, bundle, created_at)
-VALUES ($1, $2, $3, $4, $5::jsonb, now())
+INSERT INTO engine_stages (stage_id, engine_id, name, version, bundle, contract, copies, created_at)
+VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7::jsonb, now())
 `
 
 const insertStageAssetSQL = `
@@ -96,11 +129,12 @@ VALUES ($1, $2, $3, $4, $5, NULL)
 
 // commitUpsertSQL mirrors upsertSQL, plus the pointer: asset_set = the stage id.
 const commitUpsertSQL = `
-INSERT INTO engines (id, name, version, bundle, updated_at, asset_set)
-VALUES ($1, $2, $3, $4, now(), $5)
+INSERT INTO engines (id, name, version, bundle, contract, updated_at, asset_set)
+VALUES ($1, $2, $3, $4, $5, now(), $6)
 ON CONFLICT (id) DO UPDATE SET
   name = EXCLUDED.name, version = EXCLUDED.version,
-  bundle = EXCLUDED.bundle, updated_at = now(), asset_set = EXCLUDED.asset_set
+  bundle = EXCLUDED.bundle, contract = EXCLUDED.contract,
+  updated_at = now(), asset_set = EXCLUDED.asset_set
 `
 
 const copyStageAssetsSQL = `
@@ -141,8 +175,12 @@ WHERE s.stage_id = $1 AND s.engine_id = $2
 // here in the same transaction. One pending stage per engine: an earlier one is
 // replaced and its id returned so the caller can remove its bytes.
 //
-// raw is the stored bundle (the body with staged_assets taken off).
-func Stage(ctx context.Context, pool *pgxpool.Pool, info BundleInfo, raw []byte, assets []staging.Asset) (res StageResult, err error) {
+// raw is the stored bundle (the body with contract and staged_assets taken off).
+func Stage(ctx context.Context, pool *pgxpool.Pool, info BundleInfo, raw []byte, contract int, copies []readycopy.Copy, assets []staging.Asset) (res StageResult, err error) {
+	copiesJSON, err := encodeCopies(copies)
+	if err != nil {
+		return StageResult{}, err
+	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return StageResult{}, fmt.Errorf("stage %s: %w", info.ID, err)
@@ -163,7 +201,7 @@ func Stage(ctx context.Context, pool *pgxpool.Pool, info BundleInfo, raw []byte,
 	}
 
 	res.StageID = staging.NewID()
-	if _, err := tx.Exec(ctx, insertStageSQL, res.StageID, info.ID, info.Name, info.Version, raw); err != nil {
+	if _, err := tx.Exec(ctx, insertStageSQL, res.StageID, info.ID, info.Name, info.Version, raw, contract, copiesJSON); err != nil {
 		return StageResult{}, fmt.Errorf("stage %s: write stage: %w", info.ID, err)
 	}
 	for _, a := range assets {
@@ -187,8 +225,9 @@ func Stage(ctx context.Context, pool *pgxpool.Pool, info BundleInfo, raw []byte,
 }
 
 // commitStage makes a stage the live version, inside the caller's transaction:
-// upsert the item from the stage, replace its asset rows with the stage's, point
-// it at the stage's file set, delete the stage, and send the push.
+// upsert the item from the stage, replace its ready copies and its asset rows
+// with the stage's, point it at the stage's file set, delete the stage, and send
+// the push.
 //
 // THE PUSH IS IN THE TRANSACTION: Postgres delivers a NOTIFY only on commit and
 // drops it on rollback, so the announcement exists only if the version really
@@ -214,14 +253,19 @@ func commitStage(ctx context.Context, tx pgx.Tx, engineID, stageID string) (OldF
 	}
 
 	var name, version string
-	var bundle []byte
-	err := tx.QueryRow(ctx, `SELECT name, version, bundle FROM engine_stages WHERE stage_id = $1 AND engine_id = $2`,
-		stageID, engineID).Scan(&name, &version, &bundle)
+	var bundle, copiesRaw []byte
+	var contract int
+	err := tx.QueryRow(ctx, `SELECT name, version, bundle, contract, copies FROM engine_stages WHERE stage_id = $1 AND engine_id = $2`,
+		stageID, engineID).Scan(&name, &version, &bundle, &contract, &copiesRaw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return OldFiles{}, ErrStageNotFound
 	}
 	if err != nil {
 		return OldFiles{}, fmt.Errorf("commit %s: read stage: %w", engineID, err)
+	}
+	copies, err := decodeCopies(copiesRaw)
+	if err != nil {
+		return OldFiles{}, err
 	}
 
 	// Belt and braces: every caller has already checked, but a version must never
@@ -234,8 +278,16 @@ func commitStage(ctx context.Context, tx pgx.Tx, engineID, stageID string) (OldF
 		return OldFiles{}, fmt.Errorf("commit %s: %d declared files have not arrived", engineID, missing)
 	}
 
-	if _, err := tx.Exec(ctx, commitUpsertSQL, engineID, name, version, bundle, stageID); err != nil {
+	if _, err := tx.Exec(ctx, commitUpsertSQL, engineID, name, version, bundle, contract, stageID); err != nil {
 		return OldFiles{}, fmt.Errorf("commit %s: upsert: %w", engineID, err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM engine_ready_copies WHERE engine_id = $1`, engineID); err != nil {
+		return OldFiles{}, fmt.Errorf("commit %s: clear copies: %w", engineID, err)
+	}
+	for _, c := range copies {
+		if err := storeCopy(ctx, tx, engineID, c); err != nil {
+			return OldFiles{}, fmt.Errorf("commit %s: %w", engineID, err)
+		}
 	}
 	if _, err := tx.Exec(ctx, clearAssetsSQL, engineID); err != nil {
 		return OldFiles{}, fmt.Errorf("commit %s: clear asset rows: %w", engineID, err)

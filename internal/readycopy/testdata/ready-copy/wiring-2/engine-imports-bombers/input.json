@@ -1,0 +1,13 @@
+{
+  "kind": "engine",
+  "manifest": {
+    "id": "fixture-engine-bad",
+    "name": "Engine Imports Bombers",
+    "version": "1.0.0",
+    "engine": "2d",
+    "requiresApp": "0.4.0"
+  },
+  "files": {
+    "index.ts": "import { defineGame } from 'bombers';\n\nexport const make = defineGame;\n"
+  }
+}

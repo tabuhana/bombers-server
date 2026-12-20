@@ -52,7 +52,7 @@ func stageEngine(t *testing.T, pool *pgxpool.Pool, id, marker string, files ...f
 	for i, f := range files {
 		assets[i] = f.asset()
 	}
-	res, err := Stage(context.Background(), pool, info, raw, assets)
+	res, err := Stage(context.Background(), pool, info, raw, 1, nil, assets)
 	if err != nil {
 		t.Fatalf("stage %s: %v", id, err)
 	}
@@ -388,7 +388,7 @@ func TestDBLegacyPublishClearsTheSetAndTheStage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old, err := PublishLegacy(ctx, pool, info, raw)
+	old, err := PublishLegacy(ctx, pool, info, raw, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

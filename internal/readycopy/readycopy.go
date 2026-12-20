@@ -169,17 +169,44 @@ const EsbuildVersion = "0.28.1"
 type Kind string
 
 const (
-	App  Kind = "app"
-	Game Kind = "game"
+	App    Kind = "app"
+	Game   Kind = "game"
+	Engine Kind = "engine"
 )
 
+// FirstEngineWiring is the first wiring that has a ready copy of an engine.
+// Wiring 1 is frozen at 0.4.3, whose clients always compile engines locally.
+const FirstEngineWiring = 2
+
+// EngineWirings keeps the wirings an engine has a copy under (>= FirstEngineWiring),
+// ascending and without duplicates. It may be empty: BuildSet adds the newest anyway.
+func EngineWirings(wirings []int) []int {
+	seen := map[int]bool{}
+	out := []int{}
+	for _, w := range wirings {
+		if w >= FirstEngineWiring && !seen[w] {
+			seen[w] = true
+			out = append(out, w)
+		}
+	}
+	sort.Ints(out)
+	return out
+}
+
 // Copy is EXACTLY the wire object served as `ready` (field order as written).
+// An engine copy also carries EngineParts (present, possibly `{}`); apps and games
+// omit the key.
 type Copy struct {
 	Code     string   `json:"code"`
 	Contract int      `json:"contract"`
 	Wiring   int      `json:"wiring"`
 	Esbuild  string   `json:"esbuild"`
 	Parts    []string `json:"parts"` // never nil: [] for apps
+
+	// EngineParts is part name -> built code. Present (possibly `{}`) for an engine
+	// copy, absent for apps and games; a pointer so an engine with no parts still
+	// sends `{}` while apps and games leave the key out.
+	EngineParts *map[string]string `json:"engineParts,omitempty"`
 }
 
 // BuildError is a source that will not build. Each message is

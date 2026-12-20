@@ -41,7 +41,6 @@ import (
 	"github.com/tabuhana/bombers-server/internal/embeddedpg"
 	"github.com/tabuhana/bombers-server/internal/engines"
 	"github.com/tabuhana/bombers-server/internal/friends"
-	"github.com/tabuhana/bombers-server/internal/httpx"
 	"github.com/tabuhana/bombers-server/internal/installs"
 	"github.com/tabuhana/bombers-server/internal/logx"
 	"github.com/tabuhana/bombers-server/internal/media"
@@ -488,6 +487,10 @@ func buildAndServe() (*app, error) {
 	// THE ENGINE STORE: the code a game runs on, published the way apps are. Its
 	// own table, route family and `engines/` object prefix.
 	enginesHandler := engines.NewHandler(pool, storage)
+	// An engine carries a ready copy too (from wiring 2): only an admin gets its
+	// source beside one, and a publish builds one per wiring clients speak.
+	enginesHandler.SetSourceAccess(sourceAccess)
+	enginesHandler.SetSupportedWirings(supportedWirings)
 	nodeshareHandler := nodeshare.NewHandler(pool)
 	// The people axis: a record and its answers. The nudge names the NODE as
 	// well as the writer, since the client has to wake one node and not all of
@@ -592,21 +595,22 @@ func buildAndServe() (*app, error) {
 		r.Group(func(r chi.Router) {
 			r.Use(apitokens.RequireScope(apitokens.StoreRead))
 			r.Get("/apps", appsHandler.List)
-			r.With(dl.Transfer, httpx.Gzip).Get("/apps/{id}/bundle", appsHandler.Download)
-			r.With(dl.Transfer, httpx.Gzip).Get("/apps/{id}/ready", appsHandler.Ready)
+			r.With(dl.Transfer).Get("/apps/{id}/bundle", appsHandler.Download)
+			r.With(dl.Transfer).Get("/apps/{id}/ready", appsHandler.Ready)
 			r.With(dl.Transfer).Get("/apps/{id}/assets/*", appsHandler.Asset)
 			r.Get("/engines", enginesHandler.List)
-			r.With(dl.Transfer, httpx.Gzip).Get("/engines/{id}/bundle", enginesHandler.Download)
+			r.With(dl.Transfer).Get("/engines/{id}/bundle", enginesHandler.Download)
+			r.With(dl.Transfer).Get("/engines/{id}/ready", enginesHandler.Ready)
 			r.With(dl.Transfer).Get("/engines/{id}/assets/*", enginesHandler.Asset)
 			r.Get("/nodes", nodesHandler.List)
-			r.With(dl.Transfer, httpx.Gzip).Get("/nodes/{id}/bundle", nodesHandler.Download)
+			r.With(dl.Transfer).Get("/nodes/{id}/bundle", nodesHandler.Download)
 			r.With(dl.Transfer).Get("/nodes/{id}/assets/*", nodesHandler.Asset)
 			r.Get("/activities", activitiesHandler.List)
-			r.With(dl.Transfer, httpx.Gzip).Get("/activities/{id}/bundle", activitiesHandler.Download)
-			r.With(dl.Transfer, httpx.Gzip).Get("/activities/{id}/ready", activitiesHandler.Ready)
+			r.With(dl.Transfer).Get("/activities/{id}/bundle", activitiesHandler.Download)
+			r.With(dl.Transfer).Get("/activities/{id}/ready", activitiesHandler.Ready)
 			r.With(dl.Transfer).Get("/activities/{id}/assets/*", activitiesHandler.Asset)
 			r.Get("/packs", packsHandler.List)
-			r.With(dl.Transfer, httpx.Gzip).Get("/packs/{id}/bundle", packsHandler.Download)
+			r.With(dl.Transfer).Get("/packs/{id}/bundle", packsHandler.Download)
 			r.With(dl.Transfer).Get("/packs/{id}/assets/*", packsHandler.Asset)
 			// The app's own updates. On the same shelf as everything else you
 			// install from here — the difference is only that the thing being
@@ -904,6 +908,11 @@ func buildAndServe() (*app, error) {
 			logx.Warn("ready copies: apps rebuild stopped: %v", err)
 		}
 		logx.Info("ready copies: apps built %d, failed %d", built, failed)
+		built, failed, err = engines.RebuildStale(rebuildCtx, pool, false, wirings)
+		if err != nil {
+			logx.Warn("ready copies: engines rebuild stopped: %v", err)
+		}
+		logx.Info("ready copies: engines built %d, failed %d", built, failed)
 		built, failed, err = activities.RebuildStale(rebuildCtx, pool, false, wirings, engineTypes)
 		if err != nil {
 			logx.Warn("ready copies: games rebuild stopped: %v", err)

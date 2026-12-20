@@ -1,0 +1,17 @@
+{
+  "kind": "engine",
+  "manifest": {
+    "id": "fixture-engine",
+    "name": "Engine Fixture",
+    "version": "1.0.0",
+    "engine": "2d",
+    "requiresApp": "0.4.0",
+    "entry": "src/main.ts"
+  },
+  "files": {
+    "src/main.ts": "import { useState } from 'react';\nimport { clamp } from './util';\n\nexport const VERSION = '1.0.0';\n\nexport function createWorld(seed: number): { seed: number; tick: (dt: number) => number } {\n  let t = 0;\n  return { seed, tick: (dt: number) => (t = clamp(t + dt, 0, 10)) };\n}\n\nexport function useTicks(): number {\n  const [n] = useState(0);\n  return n;\n}\n\nexport default createWorld;\n",
+    "src/util.ts": "export function clamp(v: number, lo: number, hi: number): number {\n  return Math.min(hi, Math.max(lo, v));\n}\n",
+    "physics/index.ts": "import engine, { createWorld, VERSION } from 'bombers/engine/2d';\nimport { body } from './body';\n\nexport function step(world: ReturnType<typeof createWorld>, dt: number): number {\n  return world.tick(dt) + body().mass;\n}\n\nexport function fresh(seed: number) {\n  return { world: createWorld(seed), version: VERSION, same: engine === createWorld };\n}\n",
+    "physics/body.ts": "export function body(): { mass: number } {\n  return { mass: 1 };\n}\n"
+  }
+}

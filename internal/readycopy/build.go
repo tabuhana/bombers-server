@@ -84,6 +84,9 @@ func refuse(msgs ...string) error { return &BuildError{Messages: msgs} }
 // plain error. Callers go through Build / BuildFor (readycopy.go), which pick the
 // builder by wiring.
 func buildWiring1(kind Kind, bundle []byte, contract int, engineType EngineTypeFunc) (Copy, error) {
+	if kind == Engine {
+		return Copy{}, fmt.Errorf("readycopy: engines have no ready copy under wiring 1")
+	}
 	return buildWith(wiring1Rules, kind, bundle, contract, engineType)
 }
 
@@ -91,6 +94,9 @@ func buildWiring1(kind Kind, bundle []byte, contract int, engineType EngineTypeF
 // definition, only screen, widget and share wired, no node.js entry, no
 // withoutModal, no size/modalSize/edgeToEdge lines. Games are identical.
 func buildWiring2(kind Kind, bundle []byte, contract int, engineType EngineTypeFunc) (Copy, error) {
+	if kind == Engine {
+		return buildEngine(bundle, contract, 2)
+	}
 	return buildWith(wiring2Rules, kind, bundle, contract, engineType)
 }
 
@@ -112,24 +118,9 @@ var wiring2Rules = wiringRules{
 }
 
 func buildWith(rules wiringRules, kind Kind, bundle []byte, contract int, engineType EngineTypeFunc) (Copy, error) {
-	var b struct {
-		Manifest json.RawMessage   `json:"manifest"`
-		Files    map[string]string `json:"files"`
-	}
-	if err := json.Unmarshal(bundle, &b); err != nil {
-		return Copy{}, refuse("the bundle is not a {manifest, files} object of text files: " + err.Error())
-	}
-	// The manifest stays RAW so anything that is printed back (modalSize) keeps the key
-	// order it was written in; the keys below are looked up by name.
-	manifest := map[string]json.RawMessage{}
-	if t := bytes.TrimSpace(b.Manifest); len(t) > 0 && string(t) != "null" {
-		if err := json.Unmarshal(t, &manifest); err != nil {
-			return Copy{}, refuse("the manifest is not a JSON object: " + err.Error())
-		}
-	}
-	files := b.Files
-	if files == nil {
-		files = map[string]string{}
+	manifest, files, err := parseBundle(bundle)
+	if err != nil {
+		return Copy{}, err
 	}
 
 	var (

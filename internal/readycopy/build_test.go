@@ -1,6 +1,7 @@
 package readycopy
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,6 +109,9 @@ func runFixtures(t *testing.T, wiring int, root string) {
 				}
 				return "", false, nil
 			}
+			if in.Kind == "engine" && wiring < FirstEngineWiring {
+				t.Skip("engines have no ready copy under wiring 1")
+			}
 			cp, err := BuildFor(wiring, Kind(in.Kind), bundle, 1, lookup)
 
 			if _, refused := readExpected(t, filepath.Join(dir, "expected-error.txt")); refused {
@@ -139,6 +143,31 @@ func runFixtures(t *testing.T, wiring int, root string) {
 			}
 			if cp.Parts == nil {
 				t.Fatal("Parts is nil; it is never nil")
+			}
+			if in.Kind == "engine" {
+				if len(cp.Parts) != 0 {
+					t.Fatalf("an engine's parts are [], got %v", cp.Parts)
+				}
+				if cp.EngineParts == nil {
+					t.Fatal("an engine copy has EngineParts, even when empty")
+				}
+				wantParts, ok := readExpected(t, filepath.Join(dir, "expected-engine-parts.json"))
+				if !ok {
+					t.Fatal("no expected-engine-parts.json")
+				}
+				// encoding/json sorts map keys by byte order, which is JavaScript's
+				// UTF-16 order for part names ([a-z0-9-], ASCII); and it is told not to
+				// escape <, > and &, as JSON.stringify does not.
+				var buf bytes.Buffer
+				enc := json.NewEncoder(&buf)
+				enc.SetEscapeHTML(false)
+				if err := enc.Encode(*cp.EngineParts); err != nil {
+					t.Fatal(err)
+				}
+				if buf.String() != wantParts {
+					t.Fatalf("engine parts differ: %s", diffAt(buf.String(), wantParts))
+				}
+				return
 			}
 			if in.Kind == "game" {
 				wantParts, ok := readExpected(t, filepath.Join(dir, "expected-parts.json"))
