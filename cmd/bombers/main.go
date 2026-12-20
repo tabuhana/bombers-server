@@ -41,6 +41,7 @@ import (
 	"github.com/tabuhana/bombers-server/internal/embeddedpg"
 	"github.com/tabuhana/bombers-server/internal/engines"
 	"github.com/tabuhana/bombers-server/internal/friends"
+	"github.com/tabuhana/bombers-server/internal/httpx"
 	"github.com/tabuhana/bombers-server/internal/installs"
 	"github.com/tabuhana/bombers-server/internal/logx"
 	"github.com/tabuhana/bombers-server/internal/media"
@@ -591,21 +592,21 @@ func buildAndServe() (*app, error) {
 		r.Group(func(r chi.Router) {
 			r.Use(apitokens.RequireScope(apitokens.StoreRead))
 			r.Get("/apps", appsHandler.List)
-			r.With(dl.Transfer).Get("/apps/{id}/bundle", appsHandler.Download)
-			r.With(dl.Transfer).Get("/apps/{id}/ready", appsHandler.Ready)
+			r.With(dl.Transfer, httpx.Gzip).Get("/apps/{id}/bundle", appsHandler.Download)
+			r.With(dl.Transfer, httpx.Gzip).Get("/apps/{id}/ready", appsHandler.Ready)
 			r.With(dl.Transfer).Get("/apps/{id}/assets/*", appsHandler.Asset)
 			r.Get("/engines", enginesHandler.List)
-			r.With(dl.Transfer).Get("/engines/{id}/bundle", enginesHandler.Download)
+			r.With(dl.Transfer, httpx.Gzip).Get("/engines/{id}/bundle", enginesHandler.Download)
 			r.With(dl.Transfer).Get("/engines/{id}/assets/*", enginesHandler.Asset)
 			r.Get("/nodes", nodesHandler.List)
-			r.With(dl.Transfer).Get("/nodes/{id}/bundle", nodesHandler.Download)
+			r.With(dl.Transfer, httpx.Gzip).Get("/nodes/{id}/bundle", nodesHandler.Download)
 			r.With(dl.Transfer).Get("/nodes/{id}/assets/*", nodesHandler.Asset)
 			r.Get("/activities", activitiesHandler.List)
-			r.With(dl.Transfer).Get("/activities/{id}/bundle", activitiesHandler.Download)
-			r.With(dl.Transfer).Get("/activities/{id}/ready", activitiesHandler.Ready)
+			r.With(dl.Transfer, httpx.Gzip).Get("/activities/{id}/bundle", activitiesHandler.Download)
+			r.With(dl.Transfer, httpx.Gzip).Get("/activities/{id}/ready", activitiesHandler.Ready)
 			r.With(dl.Transfer).Get("/activities/{id}/assets/*", activitiesHandler.Asset)
 			r.Get("/packs", packsHandler.List)
-			r.With(dl.Transfer).Get("/packs/{id}/bundle", packsHandler.Download)
+			r.With(dl.Transfer, httpx.Gzip).Get("/packs/{id}/bundle", packsHandler.Download)
 			r.With(dl.Transfer).Get("/packs/{id}/assets/*", packsHandler.Asset)
 			// The app's own updates. On the same shelf as everything else you
 			// install from here — the difference is only that the thing being
