@@ -27,9 +27,12 @@ import (
 
 // `bombers update` is TWO commands, split by what each one needs the server to be.
 //
-//	bombers update          pull, build, TEST against a real database. The server
-//	                        may be running: nothing here touches its database or
-//	                        its binary.
+//	bombers update          pull, build and stage. The server may be running:
+//	                        nothing here touches its database or its binary.
+//	bombers update --test   the same, and TEST against a real database first.
+//	                        The database tests run ONLY with --test (the user's
+//	                        call, 2026-12-20: the automatic rule ran them on
+//	                        nearly every update).
 //	bombers update apply    migrate and swap the binary. The server must be
 //	                        stopped: this is the only part that needs it down.
 //
@@ -75,7 +78,7 @@ func runUpdate(args []string) {
 		// the only thing left is the migration with this binary's own embed. That
 		// one DOES touch the database, so the server must be stopped for it.
 		refuseWhileRunning()
-		logx.Warn("update: no install record — migrating with this binary's own migrations (run `bombers install` to enable rebuilds, and the database tests that gate an update)")
+		logx.Warn("update: no install record — migrating with this binary's own migrations (run `bombers install` to enable rebuilds and `bombers update --test`)")
 		migrateNow("")
 		return
 	}
@@ -95,20 +98,21 @@ func runUpdate(args []string) {
 		logx.Fatal("update: %v", err)
 	}
 
-	// The tests run only when this update changes the database (or on `--test`).
-	// A skip is not a failure; the fail-on-skip rule applies only to a run.
-	// "Changes the database" is a migration that differs, or code changed in a
-	// package that HAS database tests, since the installed version.
-	dbPkgs, derr := discoverDBPackages(rec.Source)
-	run, reasons := decideDBTests(gatherDBEvidence(rec.Source, parsed.Test, dbPkgs, derr))
+	// The database tests run ONLY on `--test`; a plain update builds and stages
+	// without them (the user's call, 2026-12-20: the automatic rule ran them on
+	// nearly every update). A skip is not a failure; the fail-on-skip rule applies
+	// only to a run. When not run, no package is discovered, no database is opened
+	// and no git is asked.
+	run := parsed.Test
 	var tests dbTestReport
 	skipped := ""
 	if run {
 		var terr error
+		dbPkgs, derr := discoverDBPackages(rec.Source)
 		if derr != nil {
 			terr = fmt.Errorf("the database tests could not run: %w", derr)
 		} else {
-			tests, terr = runDatabaseTests(rec.Source, dbPkgs, reasons)
+			tests, terr = runDatabaseTests(rec.Source, dbPkgs, []string{"`--test` was given"})
 		}
 		if terr != nil {
 			_ = os.Remove(staged)
@@ -118,7 +122,7 @@ func runUpdate(args []string) {
 			os.Exit(1)
 		}
 	} else {
-		skipped = skippedNoChange
+		skipped = skippedNotAsked
 	}
 
 	st := stageRecord{Commit: gitHead(rec.Source), At: time.Now().UTC(), Tests: tests.Total, Packages: tests.Packages, SkippedReason: skipped}
@@ -130,11 +134,10 @@ func runUpdate(args []string) {
 	if run {
 		fmt.Printf("Update ready: built, and %d database tests passed.\n", tests.Total)
 	} else {
-		fmt.Println("No database change and no change to code with database tests since the installed version: database tests skipped. Run `bombers update --test` to run them anyway.")
+		fmt.Println("Database tests skipped: they run only with `bombers update --test`.")
 		fmt.Println()
 		fmt.Println("Update ready: built (database tests skipped).")
 	}
-	fmt.Println("Note: skipping the database tests when nothing changed is new. It takes effect from the update AFTER the one that installs it, because the old installed binary runs each update.")
 	// One line, as root, with `;` between the three steps and not `&&`: a failed
 	// apply leaves the old binary and the old schema (each migration rolls back,
 	// the swap never happens), so starting again is always safe, and `&&` would
@@ -186,17 +189,6 @@ func runUpdateApply() {
 	if err := migrateFromCheckout(filepath.Join(rec.Source, migrationsDir)); err != nil {
 		logx.Fatal("update apply: %v\n  The installed binary was NOT replaced; the staged build is kept. Fix the cause and run `bombers update apply` again.", err)
 	}
-	// Only now, after the migration SUCCEEDED, is this the installed version: record
-	// the commit (the one the tests were run for) and what the migration files said,
-	// so the next `bombers update` can tell a change from none. Written even when
-	// there was nothing to migrate, so the record exists from here on. A failed
-	// write is not fatal, since a missing record only makes the next update run the
-	// tests.
-	if fp, ferr := fingerprintDir(filepath.Join(rec.Source, migrationsDir)); ferr != nil {
-		logx.Warn("update apply: could not fingerprint the migrations (the next update will run the database tests): %v", ferr)
-	} else if serr := saveInstalled(installedRecord{Commit: st.Commit, Migrations: fp}); serr != nil {
-		logx.Warn("update apply: could not save the installed record (the next update will run the database tests): %v", serr)
-	}
 	if err := installStaged(staged, rec.Binary); err != nil {
 		logx.Fatal("update apply: migrated, but replacing the binary failed: %v\n  The staged build is kept; run `bombers update apply` again (the migration is idempotent).", err)
 	}
@@ -247,7 +239,7 @@ type stageRecord struct {
 	// path), so the record says WHAT was proved and not only how many. Absent in a
 	// record written by an older binary.
 	Packages map[string]int `json:"packages,omitempty"`
-	// SkippedReason is why no database test ran ("no database change"), empty
+	// SkippedReason is why no database test ran (skippedNotAsked), empty
 	// when they did. Tests is 0 then, and that is not a failure.
 	SkippedReason string `json:"skipped_reason,omitempty"`
 }
