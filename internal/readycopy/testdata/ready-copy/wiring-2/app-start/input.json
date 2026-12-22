@@ -1,0 +1,16 @@
+{
+  "kind": "app",
+  "manifest": {
+    "id": "fixture-start",
+    "name": "Start Fixture",
+    "version": "1.0.0",
+    "icon": "Timer",
+    "requiresApp": "0.4.7"
+  },
+  "files": {
+    "screen.jsx": "import { KEY } from './keys.js';\n\nexport function screen(sdk) {\n  const [view] = sdk.state(KEY, 'today');\n  const items = sdk.records.use('item');\n  sdk.screen.ready(items.ready);\n  return <p>{view}: {items.list.length}</p>;\n}\n",
+    "share.js": "export const share = { items: ({ records }) => records.find('item') };\n",
+    "start.js": "import { KEY } from './keys.js';\n\nexport function start(sdk) {\n  sdk.screen.onOpen((name) => sdk.session.set(KEY, name));\n  return () => sdk.session.remove(KEY);\n}\n",
+    "keys.js": "export const KEY = 'view';\n"
+  }
+}

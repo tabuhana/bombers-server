@@ -72,7 +72,10 @@ type BundleInfo struct {
 }
 
 // parseBundle validates a raw bundle: valid JSON, a manifest object with a
-// non-empty id + name, and at least one string-valued file.
+// non-empty id + name, at least one string-valued file, and a manifest `start`
+// that agrees with the files. That last one is checked because a ready copy built
+// without its start is refused by the client, and the client tells that from the
+// manifest (only an admin is served the source).
 //
 // IT DOES NOT KNOW WHAT AN APP IS, and must not learn. A skin, a widget
 // declaration and an icon block are the client's vocabulary; the server stores
@@ -90,6 +93,8 @@ func parseBundle(raw []byte) (BundleInfo, error) {
 			ID      string `json:"id"`
 			Name    string `json:"name"`
 			Version string `json:"version"`
+			// Raw, so that a value that is not true or false is told apart.
+			Start json.RawMessage `json:"start"`
 		} `json:"manifest"`
 		Files map[string]string `json:"files"`
 	}
@@ -110,6 +115,21 @@ func parseBundle(raw []byte) (BundleInfo, error) {
 	}
 	if len(b.Files) == 0 {
 		return BundleInfo{}, errors.New("bundle has no files (or file contents aren't strings)")
+	}
+	var saysStart bool
+	switch string(b.Manifest.Start) {
+	case "", "null", "false":
+	case "true":
+		saysStart = true
+	default:
+		return BundleInfo{}, errors.New(`the manifest's "start" must be true or false`)
+	}
+	startFile := readycopy.AppStartFile(b.Files)
+	if saysStart && startFile == "" {
+		return BundleInfo{}, errors.New(`the manifest says "start": true but there is no start.jsx or start.js`)
+	}
+	if !saysStart && startFile != "" {
+		return BundleInfo{}, fmt.Errorf(`%s is a start file but the manifest does not say "start": true — publish it from a Bombers that knows start.js (0.4.7 or newer)`, startFile)
 	}
 	return BundleInfo{ID: id, Name: name, Version: strings.TrimSpace(b.Manifest.Version)}, nil
 }

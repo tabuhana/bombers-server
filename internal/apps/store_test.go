@@ -91,7 +91,8 @@ func TestPublishRefusesAnIDThatIsAPath(t *testing.T) {
 // THE SERVER DOES NOT KNOW WHAT AN APP IS, and must not learn. A skin, a widget
 // declaration and an icon block are the client's vocabulary; the bundle is
 // stored opaquely, so what an app declares can change in a client release and
-// never in a deploy. A `parseBundle` that started checking for `skin` would
+// never in a deploy. (`start` is the one field checked, against the files:
+// TestParseBundleStartAgreement.) A `parseBundle` that started checking for `skin` would
 // make every future manifest field a migration.
 func TestPublishDoesNotJudgeTheManifest(t *testing.T) {
 	// No skin, no icon, no widget — nothing an app is supposed to have.
@@ -101,6 +102,39 @@ func TestPublishDoesNotJudgeTheManifest(t *testing.T) {
 	}
 	if info.ID != "bare" || info.Name != "Bare" {
 		t.Errorf("got %+v", info)
+	}
+}
+
+// The manifest's `start` and the start file must agree: a ready copy built
+// without its start is refused by the client.
+func TestParseBundleStartAgreement(t *testing.T) {
+	const screen = `"screen.jsx":"x"`
+	const withStart = `"screen.jsx":"x","start.js":"y"`
+	cases := []struct {
+		name  string
+		start string // the manifest's extra member
+		files string
+		ok    bool
+	}{
+		{"true with a start file", `,"start":true`, withStart, true},
+		{"absent with no start file", ``, screen, true},
+		{"true with no start file", `,"start":true`, screen, false},
+		{"start file, absent", ``, withStart, false},
+		{"start file, false", `,"start":false`, withStart, false},
+		{"not a boolean", `,"start":"yes"`, withStart, false},
+		{"a blank start file is none", ``, `"screen.jsx":"x","start.js":" \n\t"`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"manifest":{"id":"x","name":"X"` + tc.start + `},"files":{` + tc.files + `}}`
+			_, err := parseBundle([]byte(body))
+			if tc.ok && err != nil {
+				t.Errorf("refused: %v", err)
+			}
+			if !tc.ok && err == nil {
+				t.Error("accepted")
+			}
+		})
 	}
 }
 

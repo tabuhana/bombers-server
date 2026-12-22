@@ -62,11 +62,12 @@ var partName = regexp.MustCompile(`^[a-z0-9-]+$`)
 // (client: compile.ts PieceName, pickEntry, synthesizeEntry).
 var pieceOrder = []string{"screen", "tile", "widget", "modal", "commands", "offers", "share"}
 
-// pieceOrder2 is wiring 2's: an app has a screen, a widget and a share, and every
-// other file (tile.jsx, modal.jsx, commands.js, offers.js, node.js) is an ordinary
+// pieceOrder2 is wiring 2's: an app has a screen, a widget, a share and a start
+// (start added 2026-12-22 without a new wiring: an app with none builds to the same
+// bytes), and every other file (tile.jsx, modal.jsx, commands.js, offers.js, node.js) is an ordinary
 // file, bundled only if something imports it (client: compile.ts PieceName,
 // pickEntry, synthesizeEntry).
-var pieceOrder2 = []string{"screen", "widget", "share"}
+var pieceOrder2 = []string{"screen", "widget", "share", "start"}
 
 // gameEntryCandidates are the conventional entries of a game, in order
 // (client: games/compile.ts ENTRY_CANDIDATES).
@@ -91,7 +92,7 @@ func buildWiring1(kind Kind, bundle []byte, contract int, engineType EngineTypeF
 }
 
 // buildWiring2 is wiring 1 with the client's newer app entry: the defineApp
-// definition, only screen, widget and share wired, no node.js entry, no
+// definition, only screen, widget, share and start wired, no node.js entry, no
 // withoutModal, no size/modalSize/edgeToEdge lines. Games are identical.
 func buildWiring2(kind Kind, bundle []byte, contract int, engineType EngineTypeFunc) (Copy, error) {
 	if kind == Engine {
@@ -309,17 +310,30 @@ func synthesizeEntry(manifest map[string]json.RawMessage, found map[string]strin
 	return strings.Join(lines, "\n"), nil
 }
 
+// pieceFile is the file that is a piece: <piece>.jsx, then <piece>.js, the first
+// whose text is not blank, or "" when there is none.
+func pieceFile(files map[string]string, piece string) string {
+	for _, cand := range []string{piece + ".jsx", piece + ".js"} {
+		if !jsBlank(files[cand]) {
+			return cand
+		}
+	}
+	return ""
+}
+
+// AppStartFile is the start file wiring 2 would wire into an app with these files,
+// "" when there is none. The publish check asks this so it cannot disagree with
+// the builder.
+func AppStartFile(files map[string]string) string { return pieceFile(files, "start") }
+
 // appEntry2 is wiring 2's app entry: always the synthesized one, from screen,
-// widget and share only (client: compile.ts pickEntry). A node.js is an ordinary
+// widget, share and start only (client: compile.ts pickEntry). A node.js is an ordinary
 // file here, never the entry.
 func appEntry2(manifest map[string]json.RawMessage, files map[string]string) (string, *string, error) {
 	found := map[string]string{}
 	for _, p := range pieceOrder2 {
-		for _, cand := range []string{p + ".jsx", p + ".js"} {
-			if !jsBlank(files[cand]) {
-				found[p] = cand
-				break
-			}
+		if file := pieceFile(files, p); file != "" {
+			found[p] = file
 		}
 	}
 	if found["screen"] == "" && found["widget"] == "" {

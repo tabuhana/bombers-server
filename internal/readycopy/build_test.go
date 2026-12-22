@@ -453,6 +453,59 @@ func TestWiring2EntryText(t *testing.T) {
 	}
 }
 
+// The app-start fixture under wiring 1 (frozen): start.js is an ordinary file
+// nothing imports, so it builds and no start is wired. Wiring 2's bytes for the
+// same input are TestFixtures'.
+func TestWiring1IgnoresStart(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(fixtureDir, "wiring-2", "app-start", "input.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var in fixtureInput
+	if err := json.Unmarshal(raw, &in); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := json.Marshal(map[string]any{"manifest": in.Manifest, "files": in.Files})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The code is minified, so the names the entry gives (__start) are gone either
+	// way; what tells whether start.js was bundled is a property only its body
+	// uses, which minifying keeps. Wiring 2 is the control: it must have it.
+	const startOnly = "onOpen"
+	cp, err := BuildFor(1, App, bundle, 1, nil)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if strings.Contains(cp.Code, startOnly) {
+		t.Fatalf("wiring 1 bundled start.js: %s", cp.Code)
+	}
+	cp2, err := BuildFor(2, App, bundle, 1, nil)
+	if err != nil {
+		t.Fatalf("build wiring 2: %v", err)
+	}
+	if !strings.Contains(cp2.Code, startOnly) {
+		t.Fatalf("wiring 2 did not bundle start.js: %s", cp2.Code)
+	}
+}
+
+func TestAppStartFile(t *testing.T) {
+	cases := []struct {
+		name  string
+		files map[string]string
+		want  string
+	}{
+		{"jsx wins over js", map[string]string{"start.jsx": "x", "start.js": "y"}, "start.jsx"},
+		{"blank jsx falls through", map[string]string{"start.jsx": " \n\t", "start.js": "y"}, "start.js"},
+		{"neither", map[string]string{"screen.jsx": "x", "lib/start.js": "y"}, ""},
+	}
+	for _, c := range cases {
+		if got := AppStartFile(c.files); got != c.want {
+			t.Errorf("%s: AppStartFile = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
 // A tile.jsx, modal.jsx, commands.js and node.js beside a screen are ordinary
 // files on wiring 2: not in the entry, and not bundled unless imported.
 func TestWiring2OrdinaryPieces(t *testing.T) {

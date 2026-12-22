@@ -27,3 +27,8 @@ only the screen and the modal. Under wiring 1 it is REFUSED, and that is the fro
 0.4.3 behaviour, not a fault: those rules take `modal.jsx` out of an app's files
 (`withoutModal`), so `./modal` matches nothing. Its `expected-error.txt` holds the
 words this builder says.
+
+`app-start` (an app with a `start.js`, copied byte for byte from the client) is in
+`wiring-2/` only. Under wiring 1 `start.js` is an ordinary file nothing imports,
+which `TestWiring1IgnoresStart` in `build_test.go` pins separately, using the same
+input.
